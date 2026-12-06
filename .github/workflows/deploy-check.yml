@@ -1,0 +1,37 @@
+name: Deploy check
+
+# Heroku auto-deploys main and once skipped a release with CI green (roadmap 18.1). After CI
+# passes on main, wait for production to serve the API that commit's schema describes.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# A newer main supersedes an older check: production should be heading for the newer commit.
+concurrency:
+  group: deploy-check
+  cancel-in-progress: true
+
+jobs:
+  production-matches-main:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      # The schema CI dumped for this exact commit, so no backend dependencies are installed.
+      - uses: actions/download-artifact@v8
+        with:
+          name: openapi-schema
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Production serves this commit's API
+        run: python3 backend/scripts/check_deploy.py openapi.json --url "${BACKEND_URL}/openapi.json" --wait 1200
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
