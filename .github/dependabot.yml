@@ -4,6 +4,10 @@ updates:
     directory: /backend
     schedule:
       interval: weekly
+    ignore:
+      # Every supabase package (2.34.1) requires httpx<0.29. Remove once a release accepts 0.29.
+      - dependency-name: "httpx"
+        versions: [">=0.29"]
     groups:
       backend-deps:
         patterns: ["*"]
