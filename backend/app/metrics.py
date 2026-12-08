@@ -30,6 +30,13 @@ EDGAR_REQUESTS = Counter(
     ["outcome", "status"],
 )
 
+# Requests `_get_with_retry` refused to send because SEC blocked a recent one. Not attempts:
+# SEC never saw them, so they stay out of `edgar_requests`.
+EDGAR_SKIPPED = Counter(
+    "edgar_skipped",
+    "EDGAR requests not sent during a cooldown after a 403 or 429.",
+)
+
 EDGAR_PACE_WAIT = Histogram(
     "edgar_pace_wait_seconds",
     "Time a request waited for its pacing slot before going to SEC.",

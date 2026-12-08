@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
 from app.cache import insiders_cache, pay_cache, peers_cache, profile_cache
 from app.config import settings
-from app.metrics import EDGAR_PACE_WAIT, EDGAR_REQUESTS, edgar_status
+from app.metrics import EDGAR_PACE_WAIT, EDGAR_REQUESTS, EDGAR_SKIPPED, edgar_status
 from app.models.schemas import (
     CompanyProfile,
     CompanySearchResult,
@@ -92,7 +92,41 @@ async def _pace() -> None:
 
 _RETRY_ATTEMPTS = 3
 _RETRY_BASE_DELAY = 1.0
-_RETRYABLE_STATUSES = {403, 429, 500, 502, 503, 504}
+_RETRYABLE_STATUSES = {500, 502, 503, 504}
+
+# 403 and 429 are SEC's block signals (403 is not auth). Access resumes once the request rate
+# has stayed under 10/s for 10 minutes (sec.gov/privacy.htm), so retrying cannot succeed and a
+# short pause that lets one request through a minute does not delay recovery.
+_BLOCK_STATUSES = {403, 429}
+_BLOCK_COOLDOWN = 60.0
+_MAX_BLOCK_COOLDOWN = 600.0
+_blocked_until = 0.0
+
+
+class EdgarCooldownError(httpx.HTTPError):
+    """Not sent: SEC blocked a recent request and the cooldown has not run out."""
+
+
+def _cooldown_seconds(resp: httpx.Response) -> float:
+    try:
+        seconds = float(resp.headers.get("Retry-After", ""))
+    except ValueError:
+        return _BLOCK_COOLDOWN
+    return min(seconds, _MAX_BLOCK_COOLDOWN) if seconds > 0 else _BLOCK_COOLDOWN
+
+
+def _start_cooldown(resp: httpx.Response) -> None:
+    global _blocked_until
+    seconds = _cooldown_seconds(resp)
+    _blocked_until = max(_blocked_until, time.monotonic() + seconds)
+    logger.warning("SEC answered %d; pausing EDGAR requests for %.0fs", resp.status_code, seconds)
+
+
+def _raise_if_cooling_down(url: str) -> None:
+    remaining = _blocked_until - time.monotonic()
+    if remaining > 0:
+        EDGAR_SKIPPED.inc()
+        raise EdgarCooldownError(f"EDGAR paused for {remaining:.0f}s after a block: {url}")
 
 # Shared client, opened/closed by the app lifespan; created lazily otherwise
 _client: httpx.AsyncClient | None = None
@@ -120,13 +154,16 @@ async def close_client() -> None:
 
 
 async def _get_with_retry(url: str, timeout: float) -> httpx.Response:
-    """GET with the EDGAR throttle and retry on throttling/server/transport errors."""
+    """GET with the EDGAR throttle, retrying server and transport errors. A 403 or 429 is not
+    retried: it pauses every EDGAR request in the process (`EdgarCooldownError`)."""
     delay = _RETRY_BASE_DELAY
     for attempt in range(_RETRY_ATTEMPTS):
         last_attempt = attempt == _RETRY_ATTEMPTS - 1
+        _raise_if_cooling_down(url)
         try:
             async with _semaphore:
                 await _pace()
+                _raise_if_cooling_down(url)
                 resp = await _get_client().get(url, headers=_headers(), timeout=timeout)
         except httpx.TransportError:
             EDGAR_REQUESTS.labels(
@@ -139,7 +176,9 @@ async def _get_with_retry(url: str, timeout: float) -> httpx.Response:
             continue
 
         status = edgar_status(resp.status_code)
-        if resp.status_code in _RETRYABLE_STATUSES and not last_attempt:
+        if resp.status_code in _BLOCK_STATUSES:
+            _start_cooldown(resp)
+        elif resp.status_code in _RETRYABLE_STATUSES and not last_attempt:
             EDGAR_REQUESTS.labels(outcome="retried", status=status).inc()
             await asyncio.sleep(delay)
             delay *= 2

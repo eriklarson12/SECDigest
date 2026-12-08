@@ -88,6 +88,14 @@ def test_different_params_miss_the_cache(submissions_json):
 
 
 @respx.mock
+def test_a_cooldown_is_a_502_without_reaching_sec():
+    route = respx.get(SUBMISSIONS_URL).mock(return_value=httpx.Response(429))
+    assert client.get("/api/filings/320193").status_code == 502
+    assert client.get("/api/filings/320193").status_code == 502
+    assert route.call_count == 1
+
+
+@respx.mock
 def test_errors_are_not_cached():
     route = respx.get(SUBMISSIONS_URL).mock(
         side_effect=[httpx.Response(404), httpx.Response(404)]
