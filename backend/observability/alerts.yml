@@ -13,7 +13,7 @@ groups:
           summary: "EDGAR request rate {{ $value | humanize }}/s is over the 8/s pacer"
 
       # 403 and 429 are SEC's throttling answers (403 is not auth). One is enough to act on:
-      # a block lasts minutes and every retry during it extends it.
+      # a block lasts minutes. edgar's cooldown stops the knocking; this says it started.
       - alert: EdgarBlocked
         expr: sum(increase(edgar_requests_total{status=~"403|429"}[5m])) > 0
         labels:

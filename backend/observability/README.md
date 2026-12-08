@@ -16,6 +16,7 @@ needs no account: Prometheus runs in Docker on your machine.
 |---|---|---|
 | `http_request_duration_seconds` | `method`, `route`, `status` | request start to last body byte |
 | `edgar_requests_total` | `outcome`, `status` | one per EDGAR attempt, retries included |
+| `edgar_skipped_total` | | EDGAR requests not sent during a cooldown after a 403 or 429 |
 | `edgar_pace_wait_seconds` | | time a request waited for its pacing slot |
 | `llm_requests_total` | `model`, `outcome` | Gemini generate calls |
 | `analysis_cache_total` | `result` | `POST /api/analysis` cache hits and misses |

@@ -145,25 +145,21 @@ async def test_an_edgar_success_counts_one_ok_attempt():
     assert edgar_attempts("ok", "2xx") == before + 1
 
 
+@pytest.mark.parametrize("status", [403, 429])
 @respx.mock
-async def test_an_edgar_429_counts_as_a_retried_attempt():
-    respx.get(FRAME_URL).mock(
-        side_effect=[httpx.Response(429), httpx.Response(200, json={"data": []})]
-    )
-    retried, ok = edgar_attempts("retried", "429"), edgar_attempts("ok", "2xx")
-    await edgar._get_with_retry(FRAME_URL, timeout=5)
-    assert edgar_attempts("retried", "429") == retried + 1
-    assert edgar_attempts("ok", "2xx") == ok + 1
+async def test_an_edgar_block_counts_one_failed_attempt_then_skips(status):
+    respx.get(FRAME_URL).mock(return_value=httpx.Response(status))
+    retried, failed = edgar_attempts("retried", str(status)), edgar_attempts("failed", str(status))
+    skipped = sample("edgar_skipped_total")
 
-
-@respx.mock
-async def test_a_final_edgar_403_counts_as_failed():
-    respx.get(FRAME_URL).mock(return_value=httpx.Response(403))
-    retried, failed = edgar_attempts("retried", "403"), edgar_attempts("failed", "403")
     with pytest.raises(httpx.HTTPStatusError):
         await edgar._get_with_retry(FRAME_URL, timeout=5)
-    assert edgar_attempts("retried", "403") == retried + 2
-    assert edgar_attempts("failed", "403") == failed + 1
+    with pytest.raises(edgar.EdgarCooldownError):
+        await edgar._get_with_retry(FRAME_URL, timeout=5)
+
+    assert edgar_attempts("retried", str(status)) == retried
+    assert edgar_attempts("failed", str(status)) == failed + 1
+    assert sample("edgar_skipped_total") == skipped + 1
 
 
 @respx.mock

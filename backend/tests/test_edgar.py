@@ -282,17 +282,68 @@ def test_prioritize_short_text_untouched():
 # --- retry behavior ---
 
 @respx.mock
-async def test_retry_succeeds_after_throttling(filing_html):
+async def test_retry_succeeds_after_server_errors(filing_html):
     route = respx.get(ARCHIVES_URL).mock(
         side_effect=[
-            httpx.Response(429),
-            httpx.Response(429),
+            httpx.Response(503),
+            httpx.Response(502),
             httpx.Response(200, text=filing_html),
         ]
     )
     text = await edgar.fetch_filing_text("320193", "0000320193-25-000057", "aapl-q2.htm")
     assert route.call_count == 3
     assert "Total revenue" in text
+
+
+# --- block cooldown (roadmap 18.2) ---
+
+@pytest.mark.parametrize("status", [403, 429])
+@respx.mock
+async def test_a_block_is_not_retried_and_pauses_every_request(status):
+    blocked = respx.get(ARCHIVES_URL).mock(return_value=httpx.Response(status))
+    other = respx.get(SUBMISSIONS_URL).mock(return_value=httpx.Response(200, json={}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await edgar._get_with_retry(ARCHIVES_URL, timeout=5)
+    with pytest.raises(edgar.EdgarCooldownError):
+        await edgar._get_with_retry(SUBMISSIONS_URL, timeout=5)
+
+    assert blocked.call_count == 1
+    assert other.call_count == 0
+
+
+@respx.mock
+async def test_the_first_request_after_the_cooldown_goes_to_sec():
+    route = respx.get(SUBMISSIONS_URL).mock(
+        side_effect=[httpx.Response(429), httpx.Response(200, json={})]
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await edgar._get_with_retry(SUBMISSIONS_URL, timeout=5)
+
+    edgar._blocked_until = time.monotonic() - 1
+    assert (await edgar._get_with_retry(SUBMISSIONS_URL, timeout=5)).status_code == 200
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected"),
+    [(None, 60.0), ("120", 120.0), ("86400", 600.0), ("0", 60.0), ("Wed, 21 Oct 2026 07:28:00 GMT", 60.0)],
+)
+def test_cooldown_length_honors_a_sane_retry_after(retry_after, expected):
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    assert edgar._cooldown_seconds(httpx.Response(429, headers=headers)) == expected
+
+
+@respx.mock
+async def test_a_block_during_backoff_ends_a_server_error_retry():
+    async def block_meanwhile(request):
+        edgar._blocked_until = time.monotonic() + 60
+        return httpx.Response(503)
+
+    route = respx.get(ARCHIVES_URL).mock(side_effect=block_meanwhile)
+    with pytest.raises(edgar.EdgarCooldownError):
+        await edgar._get_with_retry(ARCHIVES_URL, timeout=5)
+    assert route.call_count == 1
 
 
 @respx.mock
