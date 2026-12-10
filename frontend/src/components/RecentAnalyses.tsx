@@ -43,7 +43,7 @@ export default function RecentAnalyses() {
   // inside the `all` so a failing aggregate costs the line, never the rows.
   useEffect(() => {
     let cancelled = false;
-    Promise.all([listAnalyses(6, 0), getSectorCounts().catch(() => null)])
+    Promise.all([listAnalyses({ limit: 6 }), getSectorCounts().catch(() => null)])
       .then(([rows, counts]) => {
         if (cancelled) return;
         setCorpus(rows);

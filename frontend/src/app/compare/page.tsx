@@ -82,7 +82,7 @@ function CompareContent() {
         error: null,
         points: [],
       });
-      listAnalyses(COMPARE_HISTORY, 0, company.ticker)
+      listAnalyses({ limit: COMPARE_HISTORY, cik: company.cik })
         .then((res) =>
           updateSlot(side, { analyses: res.analyses, loading: false }),
         )

@@ -94,14 +94,12 @@ function HistoryContent() {
       // picker and never the rows.
       sectorsRef.current ??= getSectorCounts().catch(() => null);
       Promise.all([
-        listAnalyses(
-          PAGE_SIZE,
-          0,
-          undefined,
-          sicFilter ?? undefined,
-          officeFilter ?? undefined,
-          textFilter,
-        ),
+        listAnalyses({
+          limit: PAGE_SIZE,
+          sic: sicFilter ?? undefined,
+          ownerOrg: officeFilter ?? undefined,
+          q: textFilter,
+        }),
         sectorsRef.current,
       ])
         .then(([page, counts]) => {
@@ -148,14 +146,13 @@ function HistoryContent() {
   function loadMore() {
     const generation = generationRef.current;
     dispatch({ type: "moreStarted" });
-    listAnalyses(
-      PAGE_SIZE,
-      analyses.length,
-      undefined,
-      sic ?? undefined,
-      ownerOrg ?? undefined,
-      filter,
-    )
+    listAnalyses({
+      limit: PAGE_SIZE,
+      offset: analyses.length,
+      sic: sic ?? undefined,
+      ownerOrg: ownerOrg ?? undefined,
+      q: filter,
+    })
       // A dropped response still releases the spinner: the button stays hidden while it is
       // set, so no newer Load more can be in flight.
       .then((res) =>

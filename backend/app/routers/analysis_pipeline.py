@@ -23,6 +23,7 @@ from app.models.schemas import (
     RedFlag,
     SegmentRevenue,
 )
+from app.routers.filings import cached_filings
 from app.routers.llm_guards import llm_errors, require_quota
 from app.services import database, edgar, embeddings, indexing, red_flags, segments
 from app.services.llm import analyze_filing
@@ -70,6 +71,76 @@ def _parse_segments(html: str, form_type: str, accession_number: str) -> Segment
     except Exception:
         logger.warning("Segment parse failed for %s", accession_number, exc_info=True)
         return None
+
+
+# The descriptive request fields _verified replaces with EDGAR's, in log order.
+_VERIFIED_FIELDS = (
+    "cik",
+    "ticker",
+    "company_name",
+    "form_type",
+    "filing_date",
+    "primary_document",
+)
+
+
+async def _verified(payload: AnalysisRequest) -> AnalysisRequest:
+    """The request with EDGAR's answer in every field EDGAR has one for.
+
+    The stored row is the permanent cache entry for its accession, so a ticker, name or
+    form type taken on trust would be served to everyone, forever. Runs before the quota,
+    so a wrong field never costs a unit. Corrections are logged, never refused: the shipped
+    frontend sends the same values EDGAR does."""
+    cik = edgar.unpad_cik(payload.cik)
+    try:
+        filings = await cached_filings(cik, edgar.ANALYZED_FORM_TYPES, edgar.SUBMISSIONS_LIMIT)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Filing not found for this company")
+        raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
+    except httpx.HTTPError:
+        logger.warning("EDGAR filings fetch failed for CIK %s", cik, exc_info=True)
+        raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
+
+    filing = next(
+        (f for f in filings if f.accession_number.replace("-", "") == payload.accession_number),
+        None,
+    )
+    if filing is None:
+        raise HTTPException(status_code=404, detail="Filing not found for this company")
+
+    # GOOG and GOOGL are both honest for CIK 1652044, so a ticker that belongs to this CIK is
+    # kept. An unlisted filer is absent from the map and keeps the request's validated values.
+    ticker, company_name = payload.ticker, payload.company_name
+    await edgar.ensure_ticker_map()
+    listed = edgar.company_by_ticker(payload.ticker)
+    if listed is not None and edgar.unpad_cik(listed.cik) == cik:
+        company_name = listed.name
+    elif (by_cik := edgar.company_by_cik(cik)) is not None:
+        ticker, company_name = by_cik.ticker, by_cik.name
+
+    verified = payload.model_copy(
+        update={
+            "cik": cik,
+            "ticker": ticker,
+            "company_name": company_name,
+            "form_type": filing.form_type,
+            "filing_date": filing.filing_date,
+            "primary_document": filing.primary_document,
+        }
+    )
+    changed = [
+        f"{field} {getattr(payload, field)!r} -> {getattr(verified, field)!r}"
+        for field in _VERIFIED_FIELDS
+        if getattr(payload, field) != getattr(verified, field)
+    ]
+    if changed:
+        logger.warning(
+            "Analysis request for %s corrected from EDGAR: %s",
+            payload.accession_number,
+            "; ".join(changed),
+        )
+    return verified
 
 
 async def _fetch_html(payload: AnalysisRequest) -> str:
@@ -209,6 +280,9 @@ async def run_analysis(
     if cached:
         return cached
 
+    await stage(FETCHING_FILING)
+    payload = await _verified(payload)
+
     return await single_flight(
         _inflight,
         payload.accession_number,
@@ -231,7 +305,6 @@ async def _analyze(
         )
         return stored
 
-    await stage(FETCHING_FILING)
     filing_text, flags, segment_revenue = await _read_filing(payload, await _fetch_html(payload))
 
     # Consumed from the global daily budget only on cache misses that reach the

@@ -114,7 +114,7 @@ export default function ChangesPage({
   const load = useCallback(() => {
     getAnalysis(Number(id))
       .then(async (analysis) => {
-        const history = await listAnalyses(12, 0, analysis.ticker);
+        const history = await listAnalyses({ limit: 12, cik: analysis.cik });
         const prior = findPriorAnalysis(analysis, history.analyses);
         setPair({ analysis, prior });
         if (!prior) return;

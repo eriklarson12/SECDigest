@@ -19,9 +19,10 @@ from app.cache import (
     profile_cache,
     unstored_cache,
 )
-from app.models.schemas import AnalysisResponse, CompanyProfile
+from app.models.schemas import AnalysisResponse, CompanyProfile, CompanySearchResult, Filing
 from app.ratelimit import limiter
 from app.routers import analysis_pipeline
+from app.routers import filings as filings_router
 from app.services import database, edgar, embeddings, indexing, llm
 
 
@@ -153,8 +154,58 @@ def centroid_writes(monkeypatch):
     return written
 
 
+# A slice of SEC's ticker map, in SEC's order: GOOGL precedes GOOG, so it is the one
+# company_by_cik returns for CIK 1652044.
+LISTED = [
+    CompanySearchResult(cik="320193", ticker="AAPL", name="Apple Inc."),
+    CompanySearchResult(cik="1652044", ticker="GOOGL", name="Alphabet Inc."),
+    CompanySearchResult(cik="1652044", ticker="GOOG", name="Alphabet Inc."),
+]
+
+
 @pytest.fixture
-def mock_pipeline(monkeypatch, stored_analysis_row, centroid_writes):
+def listed_companies(monkeypatch):
+    """Installs LISTED as the loaded ticker map, so ensure_ticker_map never reaches SEC."""
+    cik_index: dict[int, CompanySearchResult] = {}
+    for company in LISTED:
+        cik_index.setdefault(int(company.cik), company)
+    monkeypatch.setattr(edgar, "_ticker_map", list(LISTED))
+    monkeypatch.setattr(edgar, "_cik_index", cik_index)
+    monkeypatch.setattr(edgar, "_ticker_index", {c.ticker: c for c in LISTED})
+    return LISTED
+
+
+@pytest.fixture
+def edgar_feed(monkeypatch):
+    """The submissions feed run_analysis verifies a request against (roadmap 19.3), keyed on
+    the unpadded CIK. Tests add filers or filings by mutating it. It lists VALID_PAYLOAD's
+    accession, and the next one, which the daily-cap test analyzes second."""
+    feeds = {
+        "320193": [
+            Filing(
+                accession_number="0000320193-25-000057",
+                form_type="10-Q",
+                filing_date="2025-05-02",
+                primary_document="aapl-q2.htm",
+            ),
+            Filing(
+                accession_number="0000320193-25-000058",
+                form_type="10-Q",
+                filing_date="2025-05-02",
+                primary_document="aapl-q2b.htm",
+            ),
+        ],
+    }
+
+    async def get_filings(cik, form_types=None, limit=10):
+        return list(feeds.get(edgar.unpad_cik(cik), []))
+
+    monkeypatch.setattr(filings_router, "get_filings", get_filings)
+    return feeds
+
+
+@pytest.fixture
+def mock_pipeline(monkeypatch, stored_analysis_row, centroid_writes, edgar_feed, listed_companies):
     """Mock cache-miss → fetch → LLM → store happy path; tests override pieces."""
     calls = {"llm": 0, "index": 0, "quota": 0, "profile": 0}
 

@@ -5,6 +5,7 @@ import {
   mockApi,
   mockImportApi,
   mockWatchlistApi,
+  tickerOf,
 } from "./mocks";
 
 test("star from the dashboard adds the company to the watchlist", async ({
@@ -63,8 +64,7 @@ test("a failed analysis lookup does not badge an up-to-date company", async ({
   await mockWatchlistApi(page);
   // Later registration wins: AAPL's lookup fails, MSFT's still answers empty.
   await page.route("**/api/analysis?*", async (route) => {
-    const ticker = new URL(route.request().url()).searchParams.get("ticker");
-    if (ticker === COMPANY.ticker) {
+    if (tickerOf(route.request().url()) === COMPANY.ticker) {
       await route.fulfill({ status: 500, body: "boom" });
       return;
     }

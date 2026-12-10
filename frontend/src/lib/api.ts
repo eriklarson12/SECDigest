@@ -425,19 +425,34 @@ export async function summarizeEarnings(
   );
 }
 
-export async function listAnalyses(
+export interface ListAnalysesOptions {
+  limit?: number;
+  offset?: number;
+  ticker?: string;
+  /** A company's history: one company can list under two tickers (GOOG, GOOGL). */
+  cik?: string;
+  sic?: string;
+  ownerOrg?: string;
+  q?: string;
+}
+
+/** One options object, never positional: six optional strings in a row is how a `sic`
+ * lands in the `ticker` slot. */
+export async function listAnalyses({
   limit = 20,
   offset = 0,
-  ticker?: string,
-  sic?: string,
-  ownerOrg?: string,
-  q?: string,
-): Promise<AnalysisListResponse> {
+  ticker,
+  cik,
+  sic,
+  ownerOrg,
+  q,
+}: ListAnalysesOptions = {}): Promise<AnalysisListResponse> {
   const params = new URLSearchParams({
     limit: String(limit),
     offset: String(offset),
   });
   if (ticker) params.set("ticker", ticker);
+  if (cik) params.set("cik", cik);
   if (sic) params.set("sic", sic);
   if (ownerOrg) params.set("owner_org", ownerOrg);
   if (q) params.set("q", q);

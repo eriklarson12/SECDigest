@@ -40,6 +40,8 @@ from app.services.llm import answer_question
 
 logger = logging.getLogger(__name__)
 
+_CIK_RE = re.compile(r"^\d{1,10}$")
+
 # Shorter than four digits only reaches here from a hand-edited URL; zfill below makes
 # it match, because EDGAR codes are zero-padded and 0700 is a real one.
 _SIC_RE = re.compile(r"^\d{1,4}$")
@@ -51,7 +53,7 @@ _Q_RE = re.compile(r"^[A-Za-z0-9 .&-]+$")
 # Retrieved excerpts per question
 _RETRIEVAL_K = 6
 
-# The analysis page reads this many rows of ticker history. Drift picks its prior from the same
+# The analysis page reads this many rows of company history. Drift picks its prior from the same
 # read, so the two sides choose from the same rows, and the request is a list_cache hit.
 _HISTORY_LIMIT = 12
 
@@ -97,11 +99,13 @@ async def list_analyses(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     ticker: str | None = Query(None, min_length=1, max_length=10),
+    cik: str | None = Query(None, min_length=1, max_length=10),
     sic: str | None = Query(None, min_length=1, max_length=4),
     owner_org: str | None = Query(None, min_length=1, max_length=64),
     q: str | None = Query(None, min_length=1, max_length=40),
 ):
-    """List stored analyses, optionally filtered by ticker (powers TrendChart), by SEC
+    """List stored analyses, optionally filtered by CIK (every company-scoped surface: one
+    company can list under two tickers), by ticker (kept for older clients), by SEC
     industry code (the badge link from roadmap 8.2), by SEC review office (the sector
     line from roadmap 8.5), and by `q`: a ticker prefix or a case-insensitive company-name
     substring (the history page's filter box). Any may be set; they AND.
@@ -113,6 +117,12 @@ async def list_analyses(
         ticker = ticker.upper()
         if not TICKER_RE.match(ticker):
             raise HTTPException(status_code=422, detail="Invalid ticker format")
+
+    if cik is not None:
+        if not _CIK_RE.match(cik):
+            raise HTTPException(status_code=422, detail="Invalid CIK format")
+        # analyses.cik is unpadded, and both spellings share one list_cache entry.
+        cik = edgar.unpad_cik(cik)
 
     if sic is not None:
         if not _SIC_RE.match(sic):
@@ -127,7 +137,7 @@ async def list_analyses(
             raise HTTPException(status_code=422, detail="Invalid filter")
 
     analyses, total = await database.list_analyses(
-        limit=limit, offset=offset, ticker=ticker, sic=sic, owner_org=owner_org, q=q
+        limit=limit, offset=offset, ticker=ticker, cik=cik, sic=sic, owner_org=owner_org, q=q
     )
     return AnalysisListResponse(analyses=analyses, total=total)
 
@@ -238,7 +248,7 @@ async def filing_drift(request: Request, response: Response, analysis_id: int):
         raise HTTPException(status_code=404, detail="Analysis not found")
 
     history, _ = await database.list_analyses(
-        limit=_HISTORY_LIMIT, ticker=analysis.ticker
+        limit=_HISTORY_LIMIT, cik=edgar.unpad_cik(analysis.cik)
     )
     prior = drift.pick_prior(analysis, history)
     if prior is None:
