@@ -78,7 +78,7 @@ async def create_analysis(
     # slowapi injects X-RateLimit-* into a returned Response directly when the endpoint
     # returns one (extension.py), so those survive; these two do not come from anywhere else.
     return StreamingResponse(
-        analysis_pipeline.stream_analysis(payload, background_tasks),
+        analysis_pipeline.stream_analysis(payload),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

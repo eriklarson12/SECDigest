@@ -104,6 +104,32 @@ async def test_concurrent_indexes_serialize_instead_of_interleaving(paced, monke
 
 # --- status transitions ---
 
+async def test_a_failed_count_after_indexing_reads_the_stored_count(monkeypatch, centroid_writes):
+    """run_index used to return on a chunk_count failure without touching its "indexing"
+    record, which then outlived the job until the dyno restarted."""
+    accession = "F" * 18
+
+    async def indexed(accession_number, filing_text, *, pacer=None, resume=False):
+        return 10
+
+    counts = []
+
+    async def flaky_count(accession_number):
+        counts.append(accession_number)
+        if len(counts) == 1:
+            raise RuntimeError("Supabase unreachable")
+        return 10
+
+    monkeypatch.setattr(embeddings, "index_filing", indexed)
+    monkeypatch.setattr(database, "chunk_count", flaky_count)
+    indexing.mark_scheduled(accession, 10)
+    await indexing.run_index(accession, "text")
+
+    assert await indexing.status_for(accession, 10) == indexing.IndexStatus(
+        indexing.COMPLETE, 10, 10
+    )
+
+
 async def test_status_goes_from_indexing_to_complete(paced):
     _, _, _ = paced
     accession = "C" * 18

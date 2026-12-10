@@ -9,11 +9,16 @@ import type { IndexStatus } from "./types";
  * after an analysis; polling surfaces that (an earlier-indexed filing settles on the first poll). */
 export const POLL_MS = 5000;
 
+/** Ceiling for the backoff after failed polls. */
+const MAX_RETRY_MS = 60_000;
+
 interface Poll {
   listeners: Set<(status: IndexStatus) => void>;
   /** Bumped whenever a chain is replaced, so a response already in flight cannot schedule a
    * second timer beside the new one. */
   generation: number;
+  /** Consecutive failed polls; each one doubles the wait before the next. */
+  failures: number;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -28,6 +33,7 @@ function tick(analysisId: number, generation: number): void {
     .then((status) => {
       const poll = polls.get(analysisId);
       if (!poll || poll.generation !== generation) return;
+      poll.failures = 0;
       poll.listeners.forEach((listener) => listener(status));
       if (status.state === "indexing") {
         poll.timer = setTimeout(() => tick(analysisId, generation), POLL_MS);
@@ -35,7 +41,13 @@ function tick(analysisId: number, generation: number): void {
     })
     .catch(() => {
       // Coverage is advisory — a failed poll leaves both cards on what they already show
-      // rather than putting an error on cards that still work.
+      // rather than putting an error on cards that still work. It retries with backoff:
+      // giving up froze both cards on "indexing" until a reload.
+      const poll = polls.get(analysisId);
+      if (!poll || poll.generation !== generation) return;
+      poll.failures += 1;
+      const wait = Math.min(POLL_MS * 2 ** poll.failures, MAX_RETRY_MS);
+      poll.timer = setTimeout(() => tick(analysisId, generation), wait);
     });
 }
 
@@ -49,6 +61,7 @@ export function publishIndexStatus(
   if (!poll) return;
   clearTimeout(poll.timer);
   poll.generation += 1;
+  poll.failures = 0;
   const generation = poll.generation;
   poll.listeners.forEach((listener) => listener(status));
   if (status.state === "indexing") {
@@ -63,7 +76,7 @@ export function subscribeIndexStatus(
   let poll = polls.get(analysisId);
   const first = !poll;
   if (!poll) {
-    poll = { listeners: new Set(), generation: 0 };
+    poll = { listeners: new Set(), generation: 0, failures: 0 };
     polls.set(analysisId, poll);
   }
   poll.listeners.add(listener);

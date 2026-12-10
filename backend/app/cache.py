@@ -3,8 +3,12 @@ Single dyno makes in-memory correct (same reasoning as app/quota.py) — no exte
 
 from __future__ import annotations
 
+import asyncio
 import time
-from typing import Any
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 
 class TTLCache:
@@ -37,6 +41,23 @@ class TTLCache:
     def clear(self) -> None:
         """Test hook (reset in tests/conftest.py)."""
         self._data.clear()
+
+
+async def single_flight(
+    inflight: dict[str, asyncio.Task[T]],
+    key: str,
+    factory: Callable[[], Coroutine[Any, Any, T]],
+) -> T:
+    """Run `factory` once per key across concurrent callers; every caller gets its result or
+    its exception. Shielded because awaiting a task propagates the awaiter's cancellation into
+    it, and one disconnect must not cancel the work the others are waiting on. In-process
+    only, which holds because `Dockerfile` pins `--workers 1`."""
+    task = inflight.get(key)
+    if task is None:
+        task = asyncio.create_task(factory())
+        inflight[key] = task
+        task.add_done_callback(lambda _: inflight.pop(key, None))
+    return await asyncio.shield(task)
 
 
 filings_cache = TTLCache(ttl_seconds=900, max_entries=500)
@@ -88,3 +109,7 @@ loss_base_rate_cache = TTLCache(ttl_seconds=86_400, max_entries=500)
 # list_cache: a company page load would otherwise run the RPC on every visit. A minute, because
 # a newly analysed filing should reach the panel about as fast as it reaches /history.
 ask_scope_cache = TTLCache(ttl_seconds=60, max_entries=500)
+# Analyses that were paid for and failed to store (roadmap 19.2), keyed on the dashless
+# accession. A retry stores the parked row instead of spending another unit and another
+# extraction. 20 entries at the 600k-character filing cap is about 12 MB.
+unstored_cache = TTLCache(ttl_seconds=900, max_entries=20)

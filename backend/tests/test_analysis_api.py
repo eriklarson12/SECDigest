@@ -4,12 +4,14 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import BackgroundTasks, HTTPException
 from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError
 from postgrest.types import CountMethod
 
 from app.config import settings
 from app.main import app
+from app.models.schemas import AnalysisRequest
 from app.routers import analysis as analysis_router
 from app.routers import analysis_pipeline
 from app.services import database, edgar, embeddings, indexing, segments
@@ -193,11 +195,39 @@ def test_stream_keeps_the_connection_alive_through_a_slow_extraction(
     assert frames[-1][0] == "result"
 
 
-def test_stream_still_schedules_indexing(mock_pipeline):
-    """FastAPI attaches BackgroundTasks to a directly-returned Response, so the
-    indexer must still run after the last frame."""
-    client.post("/api/analysis", json=VALID_PAYLOAD, headers=SSE)
-    assert mock_pipeline["index"] == 1
+@pytest.fixture
+def index_runs(monkeypatch):
+    """Accession numbers indexing.run_index was called with, in order."""
+    runs: list[str] = []
+
+    async def count(accession_number, filing_text):
+        runs.append(accession_number)
+
+    monkeypatch.setattr(indexing, "run_index", count)
+    return runs
+
+
+async def _drain_producers() -> None:
+    await asyncio.gather(*list(analysis_pipeline._producers))
+
+
+async def test_stream_still_schedules_indexing(mock_pipeline, index_runs):
+    """The producer owns the index job, so it runs after the result frame."""
+    frames = [f async for f in analysis_pipeline.stream_analysis(AnalysisRequest(**VALID_PAYLOAD))]
+    assert frames[-1].startswith("event: result")
+    await _drain_producers()
+    assert index_runs == ["000032019325000057"]
+
+
+async def test_a_dropped_stream_still_indexes(mock_pipeline, index_runs):
+    """A disconnect runs the response's background tasks early, before the producer had added
+    the index job to them: the row was stored, read "indexing", and was never indexed."""
+    stream = analysis_pipeline.stream_analysis(AnalysisRequest(**VALID_PAYLOAD))
+    assert (await anext(stream)).startswith("event: stage")
+    await stream.aclose()
+
+    await _drain_producers()
+    assert index_runs == ["000032019325000057"]
 
 
 def test_a_plain_accept_header_is_untouched_json(mock_pipeline):
@@ -233,24 +263,65 @@ def test_analysis_schedules_indexing_without_embedding_inline(monkeypatch, mock_
     assert seen["text"] == "Total revenue was $1,000 million."
 
 
-def test_analysis_reports_indexing_before_the_job_runs(
-    monkeypatch, mock_pipeline, stored_analysis_row
-):
-    """mark_scheduled happens in the handler, so the first poll can't miss it."""
+@pytest.fixture
+def fake_clock(monkeypatch):
+    """indexing's schedule clock, moved by hand."""
+    now = [1_000.0]
+    monkeypatch.setattr(indexing, "_clock", lambda: now[0])
+    return now
 
-    async def never_runs(accession_number, filing_text):
-        pass
+
+async def test_analysis_reports_indexing_while_the_job_is_live(
+    monkeypatch, mock_pipeline, fake_clock
+):
+    """mark_scheduled happens in the pipeline, so the first poll can't miss it, and a live job
+    reads "indexing" however long it has been running."""
+    release = asyncio.Event()
+    index = embeddings.index_filing
+
+    async def held(accession_number, filing_text, *, pacer=None, resume=False):
+        await release.wait()
+        return await index(accession_number, filing_text, pacer=pacer, resume=resume)
+
+    monkeypatch.setattr(embeddings, "index_filing", held)
+    background_tasks = BackgroundTasks()
+    stored = await analysis_pipeline.run_analysis(
+        AnalysisRequest(**VALID_PAYLOAD), background_tasks
+    )
+    accession = stored.accession_number
+    assert (await indexing.status_for(accession)).state == "indexing"
+
+    job = asyncio.create_task(background_tasks())
+    await asyncio.sleep(0)
+    fake_clock[0] += indexing._SCHEDULE_GRACE * 10
+    assert (await indexing.status_for(accession)).state == "indexing"
+
+    release.set()
+    await job
+    assert (await indexing.status_for(accession)).state == "complete"
+
+
+def test_a_scheduled_record_with_no_job_reads_the_stored_count(
+    monkeypatch, stored_analysis_row, fake_clock
+):
+    """The inverse: a record whose job never started stops claiming "indexing" after the grace
+    period and reports what is stored against the row's durable total."""
+    row = stored_analysis_row.model_copy(update={"chunks_expected": 102})
 
     async def get_row(analysis_id):
-        return stored_analysis_row
+        return row
 
-    monkeypatch.setattr(analysis_pipeline.indexing, "run_index", never_runs)
+    async def counted(accession_number):
+        return 24
+
     monkeypatch.setattr(database, "get_by_id", get_row)
-    client.post("/api/analysis", json=VALID_PAYLOAD)
+    monkeypatch.setattr(database, "chunk_count", counted)
+    indexing.mark_scheduled(row.accession_number, 102)
+    assert client.get("/api/analysis/1/index-status").json()["state"] == "indexing"
 
-    resp = client.get("/api/analysis/1/index-status")
-    assert resp.status_code == 200
-    assert resp.json()["state"] == "indexing"
+    fake_clock[0] += indexing._SCHEDULE_GRACE + 1
+    body = client.get("/api/analysis/1/index-status").json()
+    assert body == {"state": "partial", "chunks_indexed": 24, "chunks_total": 102}
 
 
 def test_indexing_failure_never_fails_the_analysis(monkeypatch, mock_pipeline):
@@ -261,6 +332,117 @@ def test_indexing_failure_never_fails_the_analysis(monkeypatch, mock_pipeline):
     resp = client.post("/api/analysis", json=VALID_PAYLOAD)
     assert resp.status_code == 200
     assert resp.json()["revenue_current"] == 1000000000.0
+
+
+# --- one run per filing in flight (roadmap 19.2) ---
+
+@pytest.fixture
+def held_extraction(monkeypatch, mock_pipeline):
+    """Holds analyze_filing until `release` is set; `entered` is set once the leader is in it."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    extract = analysis_pipeline.analyze_filing
+
+    async def held(filing_text, form_type, company_name, ticker):
+        entered.set()
+        await release.wait()
+        return await extract(filing_text, form_type, company_name, ticker)
+
+    monkeypatch.setattr(analysis_pipeline, "analyze_filing", held)
+    return entered, release
+
+
+async def _settle() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_concurrent_analyses_of_one_filing_pay_once(mock_pipeline, held_extraction):
+    entered, release = held_extraction
+    payload = AnalysisRequest(**VALID_PAYLOAD)
+    first = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    second = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    await entered.wait()
+    await _settle()
+    release.set()
+
+    a, b = await asyncio.gather(first, second)
+    assert mock_pipeline["llm"] == 1
+    assert mock_pipeline["quota"] == 1
+    assert a.id == b.id
+
+
+async def test_a_retry_after_a_dropped_stream_joins_the_running_analysis(
+    mock_pipeline, held_extraction, index_runs
+):
+    """useAnalyze re-POSTs unstreamed the moment a stream drops, while the first producer is
+    still extracting. That retry must join it, not pay for the filing a second time."""
+    entered, release = held_extraction
+    payload = AnalysisRequest(**VALID_PAYLOAD)
+    stream = analysis_pipeline.stream_analysis(payload)
+    await anext(stream)
+    await stream.aclose()
+    await entered.wait()
+
+    retry_tasks = BackgroundTasks()
+    retry = asyncio.create_task(analysis_pipeline.run_analysis(payload, retry_tasks))
+    await _settle()
+    release.set()
+    await retry
+    await retry_tasks()
+    await _drain_producers()
+
+    assert mock_pipeline["llm"] == 1
+    assert index_runs == ["000032019325000057"]
+
+
+def test_a_failed_store_is_parked_for_the_retry(monkeypatch, mock_pipeline, stored_analysis_row):
+    """The analysis is paid for by the time it is stored: a transient insert failure costs a
+    retry, not a second unit and a second extraction. The 500 is the global handler's."""
+    monkeypatch.setattr(analysis_pipeline, "_STORE_RETRY_DELAYS", (0.0, 0.0))
+    attempts = []
+
+    async def store_down(data):
+        attempts.append(data)
+        raise APIError({"message": "timeout", "code": "57014", "hint": "", "details": ""})
+
+    monkeypatch.setattr(database, "create_analysis", store_down)
+    resp = client.post("/api/analysis", json=VALID_PAYLOAD)
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "Internal server error"}
+    assert len(attempts) == 3
+
+    async def store_ok(data):
+        return stored_analysis_row
+
+    monkeypatch.setattr(database, "create_analysis", store_ok)
+    resp = client.post("/api/analysis", json=VALID_PAYLOAD)
+    assert resp.status_code == 200
+    assert resp.json()["id"] == stored_analysis_row.id
+    assert mock_pipeline["llm"] == 1
+    assert mock_pipeline["quota"] == 1
+
+
+async def test_a_leaders_failure_reaches_its_joiner(monkeypatch, mock_pipeline, held_extraction):
+    """Same filing, same answer."""
+    entered, release = held_extraction
+
+    async def llm_fail(filing_text, form_type, company_name, ticker):
+        entered.set()
+        await release.wait()
+        raise LLMError("malformed after retry")
+
+    monkeypatch.setattr(analysis_pipeline, "analyze_filing", llm_fail)
+    payload = AnalysisRequest(**VALID_PAYLOAD)
+    first = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    second = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    await entered.wait()
+    await _settle()
+    release.set()
+
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert [type(r) for r in results] == [HTTPException, HTTPException]
+    assert [r.status_code for r in results if isinstance(r, HTTPException)] == [502, 502]
+    assert mock_pipeline["quota"] == 1
 
 
 # --- GET /api/analysis/{id}/index-status ---

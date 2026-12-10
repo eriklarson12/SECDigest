@@ -364,17 +364,13 @@ async def summarize_earnings_release(
             dashless,
         )
 
-    try:
-        return await database.create_earnings_summary(
-            {
-                "accession_number": dashless,
-                "cik": unpadded,
-                "document": document,
-                "summary": extraction.summary,
-                "figures": [f.model_dump() for f in figures],
-                "model": model,
-            }
-        )
-    except Exception:
-        logger.exception("Failed to store earnings summary for %s", dashless)
-        raise HTTPException(status_code=500, detail="Failed to store earnings summary")
+    return await database.create_earnings_summary(
+        {
+            "accession_number": dashless,
+            "cik": unpadded,
+            "document": document,
+            "summary": extraction.summary,
+            "figures": [f.model_dump() for f in figures],
+            "model": model,
+        }
+    )

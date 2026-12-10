@@ -17,6 +17,7 @@ from app.cache import (
     pay_cache,
     peers_cache,
     profile_cache,
+    unstored_cache,
 )
 from app.models.schemas import AnalysisResponse, CompanyProfile
 from app.ratelimit import limiter
@@ -117,6 +118,7 @@ def reset_limits():
     earnings_cache.clear()
     ask_scope_cache.clear()
     loss_base_rate_cache.clear()
+    unstored_cache.clear()
     # The background indexer's pacer, lock and status map are process singletons
     indexing.reset()
     yield
