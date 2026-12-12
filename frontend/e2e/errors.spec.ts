@@ -4,7 +4,8 @@ import { ANALYSIS, mockApi } from "./mocks";
 test("analyze 503 shows friendly copy, retrying recovers", async ({ page }) => {
   await mockApi(page);
   // First POST fails at capacity; the retry succeeds (later routes win, and
-  // this pattern has no query string so the GET list keeps its mock).
+  // this pattern has no query string so the GET list keeps its mock). No
+  // Retry-After, so this is the per-minute copy, not the daily cap's.
   let posts = 0;
   await page.route("**/api/analysis", async (route) => {
     posts++;

@@ -58,7 +58,9 @@ test.describe("an earnings release with no stored summary", () => {
       failing
         ? route.fulfill({
             status: 503,
-            headers: { "Retry-After": "3600" },
+            // The API is another origin: without the expose header, as the backend's CORS
+            // middleware sends it, the browser hides Retry-After and the copy says "a minute".
+            headers: { "Retry-After": "3600", "Access-Control-Expose-Headers": "Retry-After" },
             json: { detail: "Daily analysis capacity reached — try again tomorrow" },
           })
         : route.fallback(),
@@ -66,7 +68,7 @@ test.describe("an earnings release with no stored summary", () => {
     await page.goto(`/company/${COMPANY.ticker}`);
     const events = page.getByRole("region", EVENTS);
     await events.getByRole("button", { name: "Summarize" }).click();
-    await expect(events.getByRole("alert")).toBeVisible();
+    await expect(events.getByRole("alert")).toContainText("tomorrow");
     await expect(events.getByRole("region", PANEL)).toHaveCount(0);
 
     failing = false;

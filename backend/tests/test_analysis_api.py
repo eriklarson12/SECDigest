@@ -159,6 +159,19 @@ def test_stream_reports_llm_quota_as_an_error_frame(monkeypatch, mock_pipeline):
     assert event == "error"
     assert data["status"] == 503
     assert data["detail"] == "Analysis service is at capacity — try again in a minute"
+    # A stream has no headers, so the wait the JSON path sends as Retry-After rides in the frame
+    assert data["retry_after"] == 60
+
+
+def test_stream_reports_a_spent_daily_cap_with_its_hour_long_wait(monkeypatch, mock_pipeline):
+    """Both 503s share a status; only the wait tells "tomorrow" from "a minute" (roadmap 19.6)."""
+    monkeypatch.setattr(settings, "daily_analysis_cap", 0)
+    resp = client.post("/api/analysis", json=VALID_PAYLOAD, headers=SSE)
+    event, data = parse_sse(resp.text)[-1]
+    assert event == "error"
+    assert data["status"] == 503
+    assert data["retry_after"] == 3600
+    assert mock_pipeline["llm"] == 0
 
 
 def test_stream_reports_edgar_failure_as_an_error_frame(monkeypatch, mock_pipeline):
@@ -170,6 +183,7 @@ def test_stream_reports_edgar_failure_as_an_error_frame(monkeypatch, mock_pipeli
     assert stages_of(frames) == ["cache_check", "fetching_filing"]
     assert frames[-1][0] == "error"
     assert frames[-1][1]["status"] == 502
+    assert "retry_after" not in frames[-1][1]
 
 
 def test_stream_keeps_the_connection_alive_through_a_slow_extraction(

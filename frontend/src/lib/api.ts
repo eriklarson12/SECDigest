@@ -41,15 +41,24 @@ function retryAfterSeconds(res: Response): number | null {
   return Number.isInteger(seconds) && seconds > 0 ? seconds : null;
 }
 
+/** One endpoint's own sentence for a status, checked before the shared defaults. */
+type ErrorCopy = Partial<Record<number, string>>;
+
+/** The daily cap answers with an hour; Gemini's per-minute limit with a minute. */
+const DAILY_RETRY_AFTER = 3600;
+
 /** Users never see raw backend errors — every status maps to friendly copy. */
 function friendlyMessage(
   status: number,
   detail: string | null,
   retryAfter: number | null,
+  copy?: ErrorCopy,
 ): string {
+  const own = copy?.[status];
+  if (own !== undefined) return own;
   switch (status) {
     case 404:
-      return "That analysis could not be found.";
+      return "That could not be found.";
     case 422:
       return detail ?? "The request was invalid — try a different filing.";
     case 429:
@@ -59,7 +68,9 @@ function friendlyMessage(
     case 502:
       return "SEC EDGAR or the analysis service is having trouble — try again shortly.";
     case 503:
-      return "Analysis service is at capacity — try again in a minute.";
+      return retryAfter !== null && retryAfter >= DAILY_RETRY_AFTER
+        ? "Daily analysis capacity reached — try again tomorrow."
+        : "Analysis service is at capacity — try again in a minute.";
     case 504:
       return "The answer took too long — try again.";
     default:
@@ -71,6 +82,7 @@ async function fetchJson<T>(
   url: string,
   init?: RequestInit,
   timeoutMs: number | null = GET_TIMEOUT_MS,
+  copy?: ErrorCopy,
 ): Promise<T> {
   let res: Response;
   try {
@@ -88,13 +100,13 @@ async function fetchJson<T>(
     );
   }
 
-  if (!res.ok) await throwApiError(res);
+  if (!res.ok) await throwApiError(res, copy);
   return res.json();
 }
 
 /** The single place a non-2xx becomes user-facing copy. Shared by the JSON and
  * streaming paths so the two mappings cannot drift apart. */
-async function throwApiError(res: Response): Promise<never> {
+async function throwApiError(res: Response, copy?: ErrorCopy): Promise<never> {
   let detail: string | null = null;
   try {
     const body = await res.json();
@@ -104,7 +116,7 @@ async function throwApiError(res: Response): Promise<never> {
   }
   throw new ApiError(
     res.status,
-    friendlyMessage(res.status, detail, retryAfterSeconds(res)),
+    friendlyMessage(res.status, detail, retryAfterSeconds(res), copy),
   );
 }
 
@@ -133,6 +145,9 @@ export async function getFilings(
 ): Promise<Filing[]> {
   return fetchJson<Filing[]>(
     `${API_URL}/filings/${cik}?form_type=${encodeURIComponent(formType)}&limit=${limit}`,
+    undefined,
+    GET_TIMEOUT_MS,
+    { 404: "SEC has no filings for this company." },
   );
 }
 
@@ -214,7 +229,12 @@ function readFrame(
     const status =
       typeof payload.status === "number" ? payload.status : TRANSPORT;
     const detail = typeof payload.detail === "string" ? payload.detail : null;
-    throw new ApiError(status, friendlyMessage(status, detail, null));
+    // A stream has no headers, so the backend puts Retry-After in the frame.
+    // An older backend omits the key and gets the generic wait.
+    const retryAfter = Number.isInteger(payload.retry_after)
+      ? (payload.retry_after as number)
+      : null;
+    throw new ApiError(status, friendlyMessage(status, detail, retryAfter));
   }
   return null;
 }
@@ -270,32 +290,31 @@ export async function createAnalysisStream(
 }
 
 export async function getAnalysis(id: number): Promise<AnalysisResponse> {
-  return fetchJson<AnalysisResponse>(`${API_URL}/analysis/${id}`);
+  return fetchJson<AnalysisResponse>(
+    `${API_URL}/analysis/${id}`,
+    undefined,
+    GET_TIMEOUT_MS,
+    { 404: "That analysis could not be found." },
+  );
 }
 
 export async function askFiling(
   id: number,
   question: string,
 ): Promise<AskResponse> {
-  try {
-    // No timeout: retrieval + generation is a two-call LLM round trip
-    return await fetchJson<AskResponse>(
-      `${API_URL}/analysis/${id}/ask`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question }),
-      },
-      null,
-    );
-  } catch (e) {
-    // 404 here means "this filing was never indexed", not "no such analysis" —
-    // filings analyzed before Q&A shipped have no chunks and can't get them.
-    if (e instanceof ApiError && e.status === 404) {
-      throw new ApiError(404, "Q&A isn't available for this filing.");
-    }
-    throw e;
-  }
+  // No timeout: retrieval + generation is a two-call LLM round trip
+  return fetchJson<AskResponse>(
+    `${API_URL}/analysis/${id}/ask`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    },
+    null,
+    // 404 here means "this filing has no chunks", not "no such analysis" —
+    // filings analyzed before Q&A shipped have none and can't get them.
+    { 404: "Q&A isn't available for this filing." },
+  );
 }
 
 /** Polled by the Ask card while a filing's background index fills in. */
@@ -307,23 +326,14 @@ export async function getIndexStatus(id: number): Promise<IndexStatus> {
  * chunks already stored. Analyzing the filing again cannot do this — one analysis per
  * filing, ever, so the cached row comes back without the indexer ever running. */
 export async function reindexFiling(id: number): Promise<IndexStatus> {
-  try {
-    return await fetchJson<IndexStatus>(
-      `${API_URL}/analysis/${id}/reindex`,
-      { method: "POST" },
-      null,
-    );
-  } catch (e) {
+  return fetchJson<IndexStatus>(
+    `${API_URL}/analysis/${id}/reindex`,
+    { method: "POST" },
+    null,
     // This endpoint's only 503 is the daily embedding budget, which resets on Google's
     // clock — the generic "try again in a minute" would send the user back 59 times.
-    if (e instanceof ApiError && e.status === 503) {
-      throw new ApiError(
-        503,
-        "Daily indexing budget spent — this filing can be indexed tomorrow.",
-      );
-    }
-    throw e;
-  }
+    { 503: "Daily indexing budget spent — this filing can be indexed tomorrow." },
+  );
 }
 
 /** Filings whose language sits nearest this one's (roadmap 9.1). Reads centroids derived from
@@ -356,27 +366,18 @@ export async function askCompany(
   cik: string,
   question: string,
 ): Promise<CompanyAskResponse> {
-  try {
-    // No timeout, as askFiling: retrieval + generation is a two-call LLM round trip
-    return await fetchJson<CompanyAskResponse>(
-      `${API_URL}/companies/${cik}/ask`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question }),
-      },
-      null,
-    );
-  } catch (e) {
+  // No timeout, as askFiling: retrieval + generation is a two-call LLM round trip
+  return fetchJson<CompanyAskResponse>(
+    `${API_URL}/companies/${cik}/ask`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    },
+    null,
     // The scope said two filings, but one can lose its last chunk between the two requests.
-    if (e instanceof ApiError && e.status === 404) {
-      throw new ApiError(
-        404,
-        "Asking across filings needs at least two indexed filings.",
-      );
-    }
-    throw e;
-  }
+    { 404: "Asking across filings needs at least two indexed filings." },
+  );
 }
 
 export async function getCompanyProfile(cik: string): Promise<CompanyProfile> {
@@ -422,6 +423,8 @@ export async function summarizeEarnings(
     `${API_URL}/companies/${cik}/earnings/${accession}`,
     { method: "POST" },
     null,
+    // No exhibit 99.1, outside the newest ten 8-Ks, or an API older than the route.
+    { 404: "This release can't be summarized." },
   );
 }
 

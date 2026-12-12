@@ -101,8 +101,27 @@ describe("createAnalysisStream", () => {
   it("maps an error frame to the same copy the JSON path shows", async () => {
     mockStream([
       frame("stage", { stage: "extracting" }),
-      frame("error", { status: 503, detail: "at capacity" }),
+      frame("error", { status: 503, detail: "at capacity", retry_after: 60 }),
     ]);
+    await expect(createAnalysisStream({} as never, () => {})).rejects.toMatchObject({
+      status: 503,
+      message: "Analysis service is at capacity — try again in a minute.",
+    });
+  });
+
+  it("reads a spent daily cap's wait from the frame, which has no headers", async () => {
+    mockStream([
+      frame("stage", { stage: "cache_check" }),
+      frame("error", { status: 503, detail: "capacity", retry_after: 3600 }),
+    ]);
+    await expect(createAnalysisStream({} as never, () => {})).rejects.toMatchObject({
+      status: 503,
+      message: "Daily analysis capacity reached — try again tomorrow.",
+    });
+  });
+
+  it("keeps the minute copy for an error frame without retry_after (an older backend)", async () => {
+    mockStream([frame("error", { status: 503, detail: "capacity" })]);
     await expect(createAnalysisStream({} as never, () => {})).rejects.toMatchObject({
       status: 503,
       message: "Analysis service is at capacity — try again in a minute.",

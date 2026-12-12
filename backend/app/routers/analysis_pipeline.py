@@ -337,6 +337,16 @@ def _frame(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def _error_frame(exc: HTTPException) -> dict:
+    """A stream has no headers of its own, so `Retry-After` rides in the frame: the daily cap
+    (3600) and Gemini's per-minute limit (60) are both 503s and need different copy."""
+    data: dict = {"status": exc.status_code, "detail": exc.detail}
+    retry_after = (exc.headers or {}).get("Retry-After")
+    if retry_after is not None:
+        data["retry_after"] = int(retry_after)
+    return data
+
+
 async def stream_analysis(payload: AnalysisRequest) -> AsyncGenerator[str, None]:
     """`stage` frames while the pipeline runs, then exactly one `result` or `error`.
 
@@ -355,7 +365,7 @@ async def stream_analysis(payload: AnalysisRequest) -> AsyncGenerator[str, None]
             stored = await run_analysis(payload, background_tasks, on_stage=queue.put)
             await queue.put(("result", stored.model_dump(mode="json")))
         except HTTPException as exc:
-            await queue.put(("error", {"status": exc.status_code, "detail": exc.detail}))
+            await queue.put(("error", _error_frame(exc)))
         except Exception:
             logger.exception("Streaming analysis failed for %s", payload.accession_number)
             await queue.put(("error", {"status": 500, "detail": "Internal server error"}))

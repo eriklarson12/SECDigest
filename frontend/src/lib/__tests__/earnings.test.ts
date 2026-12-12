@@ -54,13 +54,10 @@ describe("buttonLabel", () => {
 });
 
 describe("failureCopy", () => {
-  it("never tells the reader an analysis is missing", () => {
-    expect(failureCopy(404, "That analysis could not be found.")).toBe(
+  it("shows the mapped copy, and its own line for a throw that carries none", () => {
+    expect(failureCopy("This release can't be summarized.")).toBe(
       "This release can't be summarized.",
     );
-    expect(failureCopy(502, "SEC EDGAR is having trouble.")).toBe(
-      "SEC EDGAR is having trouble.",
-    );
-    expect(failureCopy(null, null)).toBe("Couldn't summarize this release.");
+    expect(failureCopy(null)).toBe("Couldn't summarize this release.");
   });
 });
