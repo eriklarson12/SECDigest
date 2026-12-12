@@ -17,8 +17,8 @@ import { SkeletonFilingList } from "./Skeleton";
 const NOT_ANALYZED = new Map<string, number>();
 
 /** Our own table, served from the list cache: no EDGAR request. */
-async function loadAnalyzed(ticker: string): Promise<Map<string, number>> {
-  const res = await listAnalyses(20, 0, ticker);
+async function loadAnalyzed(cik: string): Promise<Map<string, number>> {
+  const res = await listAnalyses({ limit: 20, cik });
   return analyzedByAccession(res.analyses);
 }
 
@@ -40,7 +40,7 @@ export default function FilingSelector({
   // A failed lookup leaves every row on "Analyze", which still works: the backend
   // returns a stored analysis without an LLM call.
   const analyzed = useSection(
-    company.ticker,
+    company.cik,
     loadAnalyzed,
     NOT_ANALYZED,
     "Failed to load analyses",

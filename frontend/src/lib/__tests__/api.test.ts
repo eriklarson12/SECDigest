@@ -183,11 +183,26 @@ describe("listAnalyses", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await listAnalyses(12, 0, "AAPL");
+    await listAnalyses({ limit: 12, ticker: "AAPL" });
     const url = String(fetchMock.mock.calls[0]![0]);
     expect(url).toContain("limit=12");
     expect(url).toContain("offset=0");
     expect(url).toContain("ticker=AAPL");
+  });
+
+  it("filters a company's history by CIK and omits every unset key", async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ analyses: [], total: 0 }),
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await listAnalyses({ cik: "1652044", limit: 12 });
+    const url = String(fetchMock.mock.calls[0]![0]);
+    expect(url.endsWith("/analysis?limit=12&offset=0&cik=1652044")).toBe(true);
   });
 });
 

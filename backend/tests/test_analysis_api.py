@@ -4,14 +4,18 @@ from pathlib import Path
 
 import httpx
 import pytest
+import respx
+from fastapi import BackgroundTasks, HTTPException
 from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError
 from postgrest.types import CountMethod
 
 from app.config import settings
 from app.main import app
+from app.models.schemas import AnalysisRequest, Filing
 from app.routers import analysis as analysis_router
 from app.routers import analysis_pipeline
+from app.routers import filings as filings_router
 from app.services import database, edgar, embeddings, indexing, segments
 from app.services.llm import LLMError, LLMQuotaError, LLMTimeoutError
 
@@ -193,11 +197,39 @@ def test_stream_keeps_the_connection_alive_through_a_slow_extraction(
     assert frames[-1][0] == "result"
 
 
-def test_stream_still_schedules_indexing(mock_pipeline):
-    """FastAPI attaches BackgroundTasks to a directly-returned Response, so the
-    indexer must still run after the last frame."""
-    client.post("/api/analysis", json=VALID_PAYLOAD, headers=SSE)
-    assert mock_pipeline["index"] == 1
+@pytest.fixture
+def index_runs(monkeypatch):
+    """Accession numbers indexing.run_index was called with, in order."""
+    runs: list[str] = []
+
+    async def count(accession_number, filing_text):
+        runs.append(accession_number)
+
+    monkeypatch.setattr(indexing, "run_index", count)
+    return runs
+
+
+async def _drain_producers() -> None:
+    await asyncio.gather(*list(analysis_pipeline._producers))
+
+
+async def test_stream_still_schedules_indexing(mock_pipeline, index_runs):
+    """The producer owns the index job, so it runs after the result frame."""
+    frames = [f async for f in analysis_pipeline.stream_analysis(AnalysisRequest(**VALID_PAYLOAD))]
+    assert frames[-1].startswith("event: result")
+    await _drain_producers()
+    assert index_runs == ["000032019325000057"]
+
+
+async def test_a_dropped_stream_still_indexes(mock_pipeline, index_runs):
+    """A disconnect runs the response's background tasks early, before the producer had added
+    the index job to them: the row was stored, read "indexing", and was never indexed."""
+    stream = analysis_pipeline.stream_analysis(AnalysisRequest(**VALID_PAYLOAD))
+    assert (await anext(stream)).startswith("event: stage")
+    await stream.aclose()
+
+    await _drain_producers()
+    assert index_runs == ["000032019325000057"]
 
 
 def test_a_plain_accept_header_is_untouched_json(mock_pipeline):
@@ -233,24 +265,65 @@ def test_analysis_schedules_indexing_without_embedding_inline(monkeypatch, mock_
     assert seen["text"] == "Total revenue was $1,000 million."
 
 
-def test_analysis_reports_indexing_before_the_job_runs(
-    monkeypatch, mock_pipeline, stored_analysis_row
-):
-    """mark_scheduled happens in the handler, so the first poll can't miss it."""
+@pytest.fixture
+def fake_clock(monkeypatch):
+    """indexing's schedule clock, moved by hand."""
+    now = [1_000.0]
+    monkeypatch.setattr(indexing, "_clock", lambda: now[0])
+    return now
 
-    async def never_runs(accession_number, filing_text):
-        pass
+
+async def test_analysis_reports_indexing_while_the_job_is_live(
+    monkeypatch, mock_pipeline, fake_clock
+):
+    """mark_scheduled happens in the pipeline, so the first poll can't miss it, and a live job
+    reads "indexing" however long it has been running."""
+    release = asyncio.Event()
+    index = embeddings.index_filing
+
+    async def held(accession_number, filing_text, *, pacer=None, resume=False):
+        await release.wait()
+        return await index(accession_number, filing_text, pacer=pacer, resume=resume)
+
+    monkeypatch.setattr(embeddings, "index_filing", held)
+    background_tasks = BackgroundTasks()
+    stored = await analysis_pipeline.run_analysis(
+        AnalysisRequest(**VALID_PAYLOAD), background_tasks
+    )
+    accession = stored.accession_number
+    assert (await indexing.status_for(accession)).state == "indexing"
+
+    job = asyncio.create_task(background_tasks())
+    await asyncio.sleep(0)
+    fake_clock[0] += indexing._SCHEDULE_GRACE * 10
+    assert (await indexing.status_for(accession)).state == "indexing"
+
+    release.set()
+    await job
+    assert (await indexing.status_for(accession)).state == "complete"
+
+
+def test_a_scheduled_record_with_no_job_reads_the_stored_count(
+    monkeypatch, stored_analysis_row, fake_clock
+):
+    """The inverse: a record whose job never started stops claiming "indexing" after the grace
+    period and reports what is stored against the row's durable total."""
+    row = stored_analysis_row.model_copy(update={"chunks_expected": 102})
 
     async def get_row(analysis_id):
-        return stored_analysis_row
+        return row
 
-    monkeypatch.setattr(analysis_pipeline.indexing, "run_index", never_runs)
+    async def counted(accession_number):
+        return 24
+
     monkeypatch.setattr(database, "get_by_id", get_row)
-    client.post("/api/analysis", json=VALID_PAYLOAD)
+    monkeypatch.setattr(database, "chunk_count", counted)
+    indexing.mark_scheduled(row.accession_number, 102)
+    assert client.get("/api/analysis/1/index-status").json()["state"] == "indexing"
 
-    resp = client.get("/api/analysis/1/index-status")
-    assert resp.status_code == 200
-    assert resp.json()["state"] == "indexing"
+    fake_clock[0] += indexing._SCHEDULE_GRACE + 1
+    body = client.get("/api/analysis/1/index-status").json()
+    assert body == {"state": "partial", "chunks_indexed": 24, "chunks_total": 102}
 
 
 def test_indexing_failure_never_fails_the_analysis(monkeypatch, mock_pipeline):
@@ -261,6 +334,245 @@ def test_indexing_failure_never_fails_the_analysis(monkeypatch, mock_pipeline):
     resp = client.post("/api/analysis", json=VALID_PAYLOAD)
     assert resp.status_code == 200
     assert resp.json()["revenue_current"] == 1000000000.0
+
+
+# --- the request's descriptive fields are checked against EDGAR (roadmap 19.3) ---
+
+@pytest.fixture
+def stored_row(monkeypatch, stored_analysis_row):
+    """The row data handed to the insert."""
+    written: dict = {}
+
+    async def capture(data):
+        written.update(data)
+        return stored_analysis_row
+
+    monkeypatch.setattr(database, "create_analysis", capture)
+    return written
+
+
+def test_another_companys_ticker_and_name_are_replaced(mock_pipeline, stored_row):
+    payload = {**VALID_PAYLOAD, "ticker": "GOOGL", "company_name": "Alphabet Inc."}
+    assert client.post("/api/analysis", json=payload).status_code == 200
+    assert stored_row["ticker"] == "AAPL"
+    assert stored_row["company_name"] == "Apple Inc."
+
+
+def test_edgars_form_type_wins(mock_pipeline, stored_row):
+    payload = {**VALID_PAYLOAD, "form_type": "10-K", "filing_date": "2024-01-01"}
+    assert client.post("/api/analysis", json=payload).status_code == 200
+    assert stored_row["form_type"] == "10-Q"
+    assert stored_row["filing_date"] == "2025-05-02"
+
+
+@pytest.mark.parametrize("bad", ["2025-13-45", "2025-5-2", "yesterday"])
+def test_a_malformed_filing_date_costs_nothing(mock_pipeline, bad):
+    resp = client.post("/api/analysis", json={**VALID_PAYLOAD, "filing_date": bad})
+    assert resp.status_code == 422
+    assert "Invalid filing date" in resp.text
+    assert mock_pipeline["quota"] == 0
+    assert mock_pipeline["llm"] == 0
+
+
+def test_an_accession_the_company_never_filed_is_404(mock_pipeline):
+    payload = {**VALID_PAYLOAD, "accession_number": "0000320193-25-000099"}
+    resp = client.post("/api/analysis", json=payload)
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Filing not found for this company"
+    assert mock_pipeline["quota"] == 0
+    assert mock_pipeline["llm"] == 0
+
+
+def test_a_failed_filings_read_is_502_before_the_quota(monkeypatch, mock_pipeline):
+    async def down(cik, form_types=None, limit=10):
+        raise httpx.ConnectError("boom")
+
+    monkeypatch.setattr(filings_router, "get_filings", down)
+    resp = client.post("/api/analysis", json=VALID_PAYLOAD)
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "Failed to fetch filings from EDGAR"
+    assert mock_pipeline["quota"] == 0
+
+
+def test_a_padded_cik_is_stored_unpadded(mock_pipeline, stored_row):
+    """Every CIK-keyed reader assumes unpadded; a padded row was invisible to ask-across-filings."""
+    assert client.post("/api/analysis", json={**VALID_PAYLOAD, "cik": "0000320193"}).status_code == 200
+    assert stored_row["cik"] == "320193"
+
+
+def test_an_unlisted_filer_keeps_the_requests_ticker_and_name(mock_pipeline, stored_row, edgar_feed):
+    edgar_feed["999999"] = [
+        Filing(
+            accession_number="0000999999-25-000001",
+            form_type="10-K",
+            filing_date="2025-03-01",
+            primary_document="annual.htm",
+        )
+    ]
+    payload = {
+        **VALID_PAYLOAD,
+        "cik": "999999",
+        "accession_number": "0000999999-25-000001",
+        "ticker": "PRIV",
+        "company_name": "Private Holdings",
+        "form_type": "10-K",
+        "filing_date": "2025-03-01",
+        "primary_document": "annual.htm",
+    }
+    assert client.post("/api/analysis", json=payload).status_code == 200
+    assert stored_row["ticker"] == "PRIV"
+    assert stored_row["company_name"] == "Private Holdings"
+
+
+def test_either_ticker_of_a_two_class_company_is_kept(mock_pipeline, stored_row, edgar_feed):
+    """GOOG and GOOGL share CIK 1652044; the ticker map lists GOOGL first."""
+    edgar_feed["1652044"] = [
+        Filing(
+            accession_number="0001652044-25-000014",
+            form_type="10-K",
+            filing_date="2025-02-04",
+            primary_document="goog-20241231.htm",
+        )
+    ]
+    payload = {
+        **VALID_PAYLOAD,
+        "cik": "1652044",
+        "accession_number": "0001652044-25-000014",
+        "ticker": "GOOG",
+        "company_name": "Alphabet",
+        "form_type": "10-K",
+        "filing_date": "2025-02-04",
+        "primary_document": "goog-20241231.htm",
+    }
+    assert client.post("/api/analysis", json=payload).status_code == 200
+    assert stored_row["ticker"] == "GOOG"
+    assert stored_row["company_name"] == "Alphabet Inc."
+
+
+@respx.mock
+def test_a_cache_hit_makes_no_edgar_request(monkeypatch, mock_pipeline, stored_analysis_row):
+    async def cache_hit(accession):
+        return stored_analysis_row
+
+    monkeypatch.setattr(database, "get_by_accession", cache_hit)
+    monkeypatch.setattr(filings_router, "get_filings", edgar.get_filings)
+    submissions = respx.get(url__startswith="https://data.sec.gov/submissions/").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    assert client.post("/api/analysis", json=VALID_PAYLOAD).status_code == 200
+    assert submissions.call_count == 0
+
+
+# --- one run per filing in flight (roadmap 19.2) ---
+
+@pytest.fixture
+def held_extraction(monkeypatch, mock_pipeline):
+    """Holds analyze_filing until `release` is set; `entered` is set once the leader is in it."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    extract = analysis_pipeline.analyze_filing
+
+    async def held(filing_text, form_type, company_name, ticker):
+        entered.set()
+        await release.wait()
+        return await extract(filing_text, form_type, company_name, ticker)
+
+    monkeypatch.setattr(analysis_pipeline, "analyze_filing", held)
+    return entered, release
+
+
+async def _settle() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_concurrent_analyses_of_one_filing_pay_once(mock_pipeline, held_extraction):
+    entered, release = held_extraction
+    payload = AnalysisRequest(**VALID_PAYLOAD)
+    first = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    second = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    await entered.wait()
+    await _settle()
+    release.set()
+
+    a, b = await asyncio.gather(first, second)
+    assert mock_pipeline["llm"] == 1
+    assert mock_pipeline["quota"] == 1
+    assert a.id == b.id
+
+
+async def test_a_retry_after_a_dropped_stream_joins_the_running_analysis(
+    mock_pipeline, held_extraction, index_runs
+):
+    """useAnalyze re-POSTs unstreamed the moment a stream drops, while the first producer is
+    still extracting. That retry must join it, not pay for the filing a second time."""
+    entered, release = held_extraction
+    payload = AnalysisRequest(**VALID_PAYLOAD)
+    stream = analysis_pipeline.stream_analysis(payload)
+    await anext(stream)
+    await stream.aclose()
+    await entered.wait()
+
+    retry_tasks = BackgroundTasks()
+    retry = asyncio.create_task(analysis_pipeline.run_analysis(payload, retry_tasks))
+    await _settle()
+    release.set()
+    await retry
+    await retry_tasks()
+    await _drain_producers()
+
+    assert mock_pipeline["llm"] == 1
+    assert index_runs == ["000032019325000057"]
+
+
+def test_a_failed_store_is_parked_for_the_retry(monkeypatch, mock_pipeline, stored_analysis_row):
+    """The analysis is paid for by the time it is stored: a transient insert failure costs a
+    retry, not a second unit and a second extraction. The 500 is the global handler's."""
+    monkeypatch.setattr(analysis_pipeline, "_STORE_RETRY_DELAYS", (0.0, 0.0))
+    attempts = []
+
+    async def store_down(data):
+        attempts.append(data)
+        raise APIError({"message": "timeout", "code": "57014", "hint": "", "details": ""})
+
+    monkeypatch.setattr(database, "create_analysis", store_down)
+    resp = client.post("/api/analysis", json=VALID_PAYLOAD)
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "Internal server error"}
+    assert len(attempts) == 3
+
+    async def store_ok(data):
+        return stored_analysis_row
+
+    monkeypatch.setattr(database, "create_analysis", store_ok)
+    resp = client.post("/api/analysis", json=VALID_PAYLOAD)
+    assert resp.status_code == 200
+    assert resp.json()["id"] == stored_analysis_row.id
+    assert mock_pipeline["llm"] == 1
+    assert mock_pipeline["quota"] == 1
+
+
+async def test_a_leaders_failure_reaches_its_joiner(monkeypatch, mock_pipeline, held_extraction):
+    """Same filing, same answer."""
+    entered, release = held_extraction
+
+    async def llm_fail(filing_text, form_type, company_name, ticker):
+        entered.set()
+        await release.wait()
+        raise LLMError("malformed after retry")
+
+    monkeypatch.setattr(analysis_pipeline, "analyze_filing", llm_fail)
+    payload = AnalysisRequest(**VALID_PAYLOAD)
+    first = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    second = asyncio.create_task(analysis_pipeline.run_analysis(payload, BackgroundTasks()))
+    await entered.wait()
+    await _settle()
+    release.set()
+
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert [type(r) for r in results] == [HTTPException, HTTPException]
+    assert [r.status_code for r in results if isinstance(r, HTTPException)] == [502, 502]
+    assert mock_pipeline["quota"] == 1
 
 
 # --- GET /api/analysis/{id}/index-status ---
@@ -698,8 +1010,8 @@ def recorded_list(monkeypatch):
     """Captures the filters the route hands to the database layer."""
     seen = {}
 
-    async def fake_list(limit, offset, ticker, sic, owner_org, q):
-        seen.update(ticker=ticker, sic=sic, owner_org=owner_org, q=q)
+    async def fake_list(limit, offset, ticker, sic, owner_org, q, cik=None):
+        seen.update(ticker=ticker, cik=cik, sic=sic, owner_org=owner_org, q=q)
         return [], 0
 
     monkeypatch.setattr(database, "list_analyses", fake_list)
@@ -710,6 +1022,33 @@ def test_list_uppercases_ticker_filter(recorded_list):
     resp = client.get("/api/analysis", params={"ticker": "aapl"})
     assert resp.status_code == 200
     assert recorded_list["ticker"] == "AAPL"
+
+
+def test_list_filters_by_cik_across_tickers(monkeypatch):
+    """GOOG and GOOGL share CIK 1652044: a company's history is everything filed under it."""
+    rows = [
+        _stub_row().model_copy(update={"id": 1, "ticker": "GOOG", "cik": "1652044"}),
+        _stub_row().model_copy(update={"id": 2, "ticker": "GOOGL", "cik": "1652044"}),
+        _stub_row().model_copy(update={"id": 3, "ticker": "AAPL", "cik": "320193"}),
+    ]
+
+    def fake_sync(limit, offset, ticker, sic, owner_org, q, cik=None):
+        matched = [r for r in rows if (cik is None or r.cik == cik) and (ticker is None or r.ticker == ticker)]
+        return matched, len(matched)
+
+    monkeypatch.setattr(database, "_list_analyses_sync", fake_sync)
+    body = client.get("/api/analysis", params={"cik": "1652044"}).json()
+    assert sorted(a["ticker"] for a in body["analyses"]) == ["GOOG", "GOOGL"]
+
+    both = client.get("/api/analysis", params={"cik": "1652044", "ticker": "GOOG"}).json()
+    assert [a["ticker"] for a in both["analyses"]] == ["GOOG"]
+
+
+@pytest.mark.parametrize("bad", ["abc", "12a", "-1"])
+def test_list_rejects_a_bad_cik(bad):
+    resp = client.get("/api/analysis", params={"cik": bad})
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "Invalid CIK format"
 
 
 def test_list_rejects_bad_ticker():
@@ -732,7 +1071,13 @@ def test_list_pads_short_sic(recorded_list):
 def test_list_combines_ticker_and_sic(recorded_list):
     resp = client.get("/api/analysis", params={"ticker": "aapl", "sic": "3571"})
     assert resp.status_code == 200
-    assert recorded_list == {"ticker": "AAPL", "sic": "3571", "owner_org": None, "q": None}
+    assert recorded_list == {
+        "ticker": "AAPL",
+        "cik": None,
+        "sic": "3571",
+        "owner_org": None,
+        "q": None,
+    }
 
 
 def test_list_passes_owner_org_filter(recorded_list):
@@ -754,6 +1099,7 @@ def test_list_combines_owner_org_with_sic(recorded_list):
     assert resp.status_code == 200
     assert recorded_list == {
         "ticker": None,
+        "cik": None,
         "sic": "3571",
         "owner_org": "06 Technology",
         "q": None,
@@ -855,9 +1201,16 @@ def test_list_applies_every_filter_once(monkeypatch):
             return FakeQuery()
 
     monkeypatch.setattr(database, "_get_client", lambda: FakeClient())
-    _, total = database._list_analyses_sync(20, 0, "AAPL", "3571", "06 Technology")
+    _, total = database._list_analyses_sync(
+        20, 0, "AAPL", "3571", "06 Technology", cik="320193"
+    )
 
-    assert applied == [("ticker", "AAPL"), ("sic", "3571"), ("owner_org", "06 Technology")]
+    assert applied == [
+        ("ticker", "AAPL"),
+        ("cik", "320193"),
+        ("sic", "3571"),
+        ("owner_org", "06 Technology"),
+    ]
     assert seen_kwargs.get("count") == CountMethod.exact
     assert total == 3
 
@@ -869,8 +1222,8 @@ def counted_list(monkeypatch):
     """Count reads that actually reach the database layer."""
     calls = []
 
-    def fake_sync(limit, offset, ticker, sic, owner_org, q):
-        calls.append((limit, offset, ticker, sic, owner_org, q))
+    def fake_sync(limit, offset, ticker, sic, owner_org, q, cik=None):
+        calls.append((limit, offset, ticker, sic, owner_org, q, cik))
         return [], 0
 
     monkeypatch.setattr(database, "_list_analyses_sync", fake_sync)
@@ -892,7 +1245,14 @@ def test_each_filter_combination_is_its_own_key(counted_list):
     client.get("/api/analysis", params={"limit": 20, "offset": 20})
     client.get("/api/analysis", params={"q": "apple"})
     client.get("/api/analysis", params={"q": "Apple"})
-    assert len(counted_list) == 6
+    client.get("/api/analysis", params={"cik": "320193"})
+    assert len(counted_list) == 7
+
+
+def test_a_padded_cik_shares_the_unpadded_entry(counted_list):
+    client.get("/api/analysis", params={"cik": "1652044", "limit": 12})
+    client.get("/api/analysis", params={"cik": "0001652044", "limit": 12})
+    assert counted_list == [(12, 0, None, None, None, None, "1652044")]
 
 
 def test_insert_clears_the_cache(counted_list, monkeypatch):
@@ -964,7 +1324,7 @@ def test_cached_list_survives_a_caller_mutating_it(monkeypatch):
     monkeypatch.setattr(
         database,
         "_list_analyses_sync",
-        lambda limit, offset, ticker, sic, owner_org, q: ([_stub_row()], 1),
+        lambda limit, offset, ticker, sic, owner_org, q, cik=None: ([_stub_row()], 1),
     )
     first, total = asyncio.run(database.list_analyses(limit=20))
     first.clear()
@@ -1296,7 +1656,11 @@ def test_slow_profile_lookup_is_abandoned(monkeypatch, stored_analysis_row, mock
 SEGMENTS_HTML = (Path(__file__).parent / "fixtures" / "segments" / "aapl_10k.htm").read_text()
 
 
-def test_segments_are_read_from_the_fetched_document(monkeypatch, stored_analysis_row, mock_pipeline):
+def test_segments_are_read_from_the_fetched_document(
+    monkeypatch, stored_analysis_row, mock_pipeline, edgar_feed
+):
+    # The fixture is a 10-K's markup, and EDGAR's form type is the one the parser gets.
+    edgar_feed["320193"][0] = edgar_feed["320193"][0].model_copy(update={"form_type": "10-K"})
     written = {}
     fetches = []
 

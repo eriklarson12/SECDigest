@@ -55,7 +55,7 @@ export default function AnalysisPage({
         // card so it lands in this one commit: a self-fetching card above the fold is CLS.
         // The company's red-flag events (roadmap 12.4) come in the same batch for that reason.
         const [history, financials, filings, driftResult, flagRows] = await Promise.allSettled([
-          listAnalyses(12, 0, result.ticker),
+          listAnalyses({ limit: 12, cik: result.cik }),
           getFinancials(result.cik),
           // Ten rather than the one the banner needs: the same response then also holds
           // the prior same-form filing for the no-prior line (roadmap 16.17).

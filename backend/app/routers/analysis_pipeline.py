@@ -6,12 +6,14 @@ One pipeline, two response shapes. `run_analysis` returns the stored row for JSO
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import httpx
 from fastapi import BackgroundTasks, HTTPException
 
+from app.cache import single_flight, unstored_cache
 from app.metrics import ANALYSIS_CACHE
 from app.models.schemas import (
     AnalysisRequest,
@@ -21,6 +23,7 @@ from app.models.schemas import (
     RedFlag,
     SegmentRevenue,
 )
+from app.routers.filings import cached_filings
 from app.routers.llm_guards import llm_errors, require_quota
 from app.services import database, edgar, embeddings, indexing, red_flags, segments
 from app.services.llm import analyze_filing
@@ -45,6 +48,20 @@ _PROFILE_TIMEOUT_SECONDS = 10.0
 # without a strong reference the loop is free to collect one and lose a paid-for analysis.
 _producers: set[asyncio.Task] = set()
 
+# One pipeline run per accession in flight; concurrent requests for the same filing join it.
+_inflight: dict[str, asyncio.Task[AnalysisResponse]] = {}
+
+# Waits between the store attempts: 3 tries in all.
+_STORE_RETRY_DELAYS = (0.5, 1.0)
+
+
+@dataclass(frozen=True)
+class _Unstored:
+    """A paid-for analysis whose insert failed, parked in `unstored_cache` for the retry."""
+
+    row_data: dict
+    filing_text: str
+
 
 def _parse_segments(html: str, form_type: str, accession_number: str) -> SegmentRevenue | None:
     """Swallowed like the profile lookup: the daily cap is spent by the time this result is
@@ -54,6 +71,76 @@ def _parse_segments(html: str, form_type: str, accession_number: str) -> Segment
     except Exception:
         logger.warning("Segment parse failed for %s", accession_number, exc_info=True)
         return None
+
+
+# The descriptive request fields _verified replaces with EDGAR's, in log order.
+_VERIFIED_FIELDS = (
+    "cik",
+    "ticker",
+    "company_name",
+    "form_type",
+    "filing_date",
+    "primary_document",
+)
+
+
+async def _verified(payload: AnalysisRequest) -> AnalysisRequest:
+    """The request with EDGAR's answer in every field EDGAR has one for.
+
+    The stored row is the permanent cache entry for its accession, so a ticker, name or
+    form type taken on trust would be served to everyone, forever. Runs before the quota,
+    so a wrong field never costs a unit. Corrections are logged, never refused: the shipped
+    frontend sends the same values EDGAR does."""
+    cik = edgar.unpad_cik(payload.cik)
+    try:
+        filings = await cached_filings(cik, edgar.ANALYZED_FORM_TYPES, edgar.SUBMISSIONS_LIMIT)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Filing not found for this company")
+        raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
+    except httpx.HTTPError:
+        logger.warning("EDGAR filings fetch failed for CIK %s", cik, exc_info=True)
+        raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
+
+    filing = next(
+        (f for f in filings if f.accession_number.replace("-", "") == payload.accession_number),
+        None,
+    )
+    if filing is None:
+        raise HTTPException(status_code=404, detail="Filing not found for this company")
+
+    # GOOG and GOOGL are both honest for CIK 1652044, so a ticker that belongs to this CIK is
+    # kept. An unlisted filer is absent from the map and keeps the request's validated values.
+    ticker, company_name = payload.ticker, payload.company_name
+    await edgar.ensure_ticker_map()
+    listed = edgar.company_by_ticker(payload.ticker)
+    if listed is not None and edgar.unpad_cik(listed.cik) == cik:
+        company_name = listed.name
+    elif (by_cik := edgar.company_by_cik(cik)) is not None:
+        ticker, company_name = by_cik.ticker, by_cik.name
+
+    verified = payload.model_copy(
+        update={
+            "cik": cik,
+            "ticker": ticker,
+            "company_name": company_name,
+            "form_type": filing.form_type,
+            "filing_date": filing.filing_date,
+            "primary_document": filing.primary_document,
+        }
+    )
+    changed = [
+        f"{field} {getattr(payload, field)!r} -> {getattr(verified, field)!r}"
+        for field in _VERIFIED_FIELDS
+        if getattr(payload, field) != getattr(verified, field)
+    ]
+    if changed:
+        logger.warning(
+            "Analysis request for %s corrected from EDGAR: %s",
+            payload.accession_number,
+            "; ".join(changed),
+        )
+    return verified
 
 
 async def _fetch_html(payload: AnalysisRequest) -> str:
@@ -136,12 +223,34 @@ def _row_data(
     }
 
 
-async def _store(row_data: dict) -> AnalysisResponse:
+async def _store(row_data: dict, filing_text: str) -> AnalysisResponse:
+    """Retried, because the analysis is already paid for. On the last failure the row is
+    parked for the user's retry and the exception goes on to the global 500 handler."""
+    accession_number = row_data["accession_number"]
+    for delay in _STORE_RETRY_DELAYS:
+        try:
+            return await database.create_analysis(row_data)
+        except Exception:
+            logger.warning("Store attempt failed for %s", accession_number, exc_info=True)
+            await asyncio.sleep(delay)
     try:
         return await database.create_analysis(row_data)
     except Exception:
-        logger.exception("Failed to store analysis for %s", row_data["accession_number"])
-        raise HTTPException(status_code=500, detail="Failed to store analysis")
+        unstored_cache.set(accession_number, _Unstored(row_data, filing_text))
+        logger.exception("Failed to store analysis for %s", accession_number)
+        raise
+
+
+def _schedule_index(
+    stored: AnalysisResponse,
+    chunks_expected: int,
+    filing_text: str,
+    background_tasks: BackgroundTasks,
+) -> None:
+    # Scheduled, never awaited: a full index takes minutes against the 30k tokens/minute cap, so it
+    # runs after the response while the Ask card polls /index-status; a shared lock serializes jobs.
+    indexing.mark_scheduled(stored.accession_number, chunks_expected)
+    background_tasks.add_task(indexing.run_index, stored.accession_number, filing_text)
 
 
 async def run_analysis(
@@ -153,7 +262,12 @@ async def run_analysis(
 
     Raises `HTTPException` exactly as the JSON endpoint always has. The streaming
     wrapper catches those and re-emits them as `error` frames, so there is one
-    error-status contract rather than two that can drift."""
+    error-status contract rather than two that can drift.
+
+    A cache miss joins any run already in flight for the same accession, so concurrent and
+    retried requests spend one unit and one LLM call. A joiner emits no further stages and
+    schedules no index: the leader's `background_tasks` does. An in-process map is enough
+    only because `Dockerfile` pins `--workers 1`."""
 
     async def stage(name: str) -> None:
         if on_stage is not None:
@@ -167,6 +281,30 @@ async def run_analysis(
         return cached
 
     await stage(FETCHING_FILING)
+    payload = await _verified(payload)
+
+    return await single_flight(
+        _inflight,
+        payload.accession_number,
+        lambda: _analyze(payload, background_tasks, stage),
+    )
+
+
+async def _analyze(
+    payload: AnalysisRequest,
+    background_tasks: BackgroundTasks,
+    stage: Callable[[str], Awaitable[None]],
+) -> AnalysisResponse:
+    parked: _Unstored | None = unstored_cache.get(payload.accession_number)
+    if parked is not None:
+        await stage(STORING)
+        stored = await _store(parked.row_data, parked.filing_text)
+        unstored_cache.discard(payload.accession_number)
+        _schedule_index(
+            stored, parked.row_data["chunks_expected"], parked.filing_text, background_tasks
+        )
+        return stored
+
     filing_text, flags, segment_revenue = await _read_filing(payload, await _fetch_html(payload))
 
     # Consumed from the global daily budget only on cache misses that reach the
@@ -190,13 +328,8 @@ async def run_analysis(
     row_data = _row_data(payload, analysis, profile, flags, segment_revenue, chunks_expected)
 
     await stage(STORING)
-    stored = await _store(row_data)
-
-    # Scheduled, never awaited: a full index takes minutes against the 30k tokens/minute cap, so it
-    # runs after the response while the Ask card polls /index-status; a shared lock serializes jobs.
-    indexing.mark_scheduled(stored.accession_number, chunks_expected)
-    background_tasks.add_task(indexing.run_index, stored.accession_number, filing_text)
-
+    stored = await _store(row_data, filing_text)
+    _schedule_index(stored, chunks_expected, filing_text, background_tasks)
     return stored
 
 
@@ -204,17 +337,20 @@ def _frame(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-async def stream_analysis(
-    payload: AnalysisRequest, background_tasks: BackgroundTasks
-) -> AsyncIterator[str]:
+async def stream_analysis(payload: AnalysisRequest) -> AsyncGenerator[str, None]:
     """`stage` frames while the pipeline runs, then exactly one `result` or `error`.
 
     The pipeline runs in its own task rather than inline because `extracting` is a
     single long await: a generator cannot emit a keepalive during its own await.
-    Stages arrive as `str`, the terminal frame as a tuple — that is the discriminator."""
+    Stages arrive as `str`, the terminal frame as a tuple — that is the discriminator.
+
+    The producer owns its index job rather than the response's `BackgroundTasks`: a client
+    disconnect runs the response's background tasks early, before the producer has added
+    the job, and the filing would then read "indexing" with nothing behind it."""
     queue: asyncio.Queue[str | tuple[str, dict]] = asyncio.Queue()
 
     async def produce() -> None:
+        background_tasks = BackgroundTasks()
         try:
             stored = await run_analysis(payload, background_tasks, on_stage=queue.put)
             await queue.put(("result", stored.model_dump(mode="json")))
@@ -223,6 +359,7 @@ async def stream_analysis(
         except Exception:
             logger.exception("Streaming analysis failed for %s", payload.accession_number)
             await queue.put(("error", {"status": 500, "detail": "Internal server error"}))
+        await background_tasks()
 
     # Never cancelled on client disconnect: the daily quota unit is already spent by
     # then, so letting the store finish is what makes the user's retry a cache hit.

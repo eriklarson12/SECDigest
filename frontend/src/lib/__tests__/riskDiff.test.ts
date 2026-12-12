@@ -224,12 +224,19 @@ describe("findPriorAnalysis", () => {
         "utf8",
       ),
     ) as {
-      history: { accession_number: string; form_type: string; filing_date: string | null }[];
+      history: {
+        accession_number: string;
+        ticker?: string;
+        form_type: string;
+        filing_date: string | null;
+      }[];
       cases: { subject: string; prior: string | null; why: string }[];
     };
-    const history = fixture.history.map((row, i) =>
-      analysis(i + 1, row.accession_number, row.filing_date, row.form_type),
-    );
+    // One company's history read by CIK, so a row may carry the company's other ticker.
+    const history = fixture.history.map((row, i) => ({
+      ...analysis(i + 1, row.accession_number, row.filing_date, row.form_type),
+      ticker: row.ticker ?? "AAPL",
+    }));
 
     for (const c of fixture.cases) {
       it(c.why, () => {

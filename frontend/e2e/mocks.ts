@@ -12,6 +12,15 @@ export const MSFT = {
   name: "Microsoft Corporation",
 };
 
+/** Company-scoped history reads filter by CIK (roadmap 19.4); a mock that keys its rows on
+ * ticker resolves either parameter to one. */
+export function tickerOf(url: string): string | null {
+  const params = new URL(url).searchParams;
+  const cik = params.get("cik");
+  if (cik) return [COMPANY, MSFT].find((c) => c.cik === cik)?.ticker ?? null;
+  return params.get("ticker");
+}
+
 export const COMPANY_PROFILE = {
   cik: "0000320193",
   sic: "3571",
@@ -949,7 +958,7 @@ export async function mockWatchlistApi(page: Page) {
     });
   });
   await page.route("**/api/analysis?*", async (route) => {
-    const ticker = new URL(route.request().url()).searchParams.get("ticker");
+    const ticker = tickerOf(route.request().url());
     const analyses = ticker === COMPANY.ticker ? [ANALYSIS] : [];
     await route.fulfill({ json: { analyses, total: analyses.length } });
   });
@@ -1070,7 +1079,7 @@ export async function mockCompareApi(page: Page) {
     await route.fulfill({ json: matches });
   });
   await page.route("**/api/analysis?*", async (route) => {
-    const ticker = new URL(route.request().url()).searchParams.get("ticker");
+    const ticker = tickerOf(route.request().url());
     const analyses = ticker === COMPANY.ticker ? [ANALYSIS] : [];
     await route.fulfill({ json: { analyses, total: analyses.length } });
   });

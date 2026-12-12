@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { ANALYSIS, FINANCIALS_MSFT, MSFT, mockCompareApi } from "./mocks";
+import { ANALYSIS, FINANCIALS_MSFT, MSFT, mockCompareApi, tickerOf } from "./mocks";
 
 // ANALYSIS is Apple's 10-Q. Each side gets an annual and a quarterly so the pair has a choice.
 const AAPL_10K = {
@@ -35,8 +35,7 @@ async function routeAnalyses(
   let calls = 0;
   await page.route("**/api/analysis?*", async (route) => {
     calls += 1;
-    const ticker = new URL(route.request().url()).searchParams.get("ticker");
-    const analyses = byTicker[ticker ?? ""] ?? [];
+    const analyses = byTicker[tickerOf(route.request().url()) ?? ""] ?? [];
     await route.fulfill({ json: { analyses, total: analyses.length } });
   });
   return { count: () => calls };

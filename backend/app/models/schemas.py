@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -11,6 +12,7 @@ TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 _CIK_RE = re.compile(r"^\d{1,10}$")
 _ACCESSION_RE = re.compile(r"^\d{10}-?\d{2}-?\d{6}$")
 _DOCUMENT_RE = re.compile(r"^[A-Za-z0-9._\-/]{1,255}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ALLOWED_FORM_TYPES = {"10-K", "10-Q", "10-K/A", "10-Q/A"}
 
 
@@ -281,7 +283,10 @@ class FilingAnalysis(BaseModel):
 
 class AnalysisRequest(BaseModel):
     """These fields are interpolated into EDGAR URLs — validators are a security
-    boundary (see backend/CLAUDE.md), not cosmetic checks."""
+    boundary (see backend/CLAUDE.md), not cosmetic checks.
+
+    Only `cik` and `accession_number` are authoritative. Every other field is checked
+    against EDGAR before anything is stored, and EDGAR's value wins where it has one."""
 
     accession_number: str
     cik: str
@@ -314,6 +319,22 @@ class AnalysisRequest(BaseModel):
         if not _ACCESSION_RE.match(v):
             raise ValueError("Invalid accession number format")
         return v.replace("-", "")
+
+    @field_validator("filing_date")
+    @classmethod
+    def validate_filing_date(cls, v: str | None) -> str | None:
+        # analyses.filing_date is DATE: a malformed value would pass, spend a unit and a full
+        # extraction, then fail the insert.
+        if v is None:
+            return None
+        v = v.strip()
+        try:
+            if not _DATE_RE.match(v):
+                raise ValueError
+            date.fromisoformat(v)
+        except ValueError:
+            raise ValueError("Invalid filing date") from None
+        return v
 
     @field_validator("primary_document")
     @classmethod

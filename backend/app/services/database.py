@@ -197,6 +197,7 @@ def _list_analyses_sync(
     sic: str | None,
     owner_org: str | None,
     q: str | None = None,
+    cik: str | None = None,
 ) -> tuple[list[AnalysisResponse], int]:
     # One request, not two. PostgREST reports the match total in Content-Range, and it
     # counts the whole filtered set rather than the returned window — so the page and its
@@ -204,6 +205,8 @@ def _list_analyses_sync(
     query = _get_client().table("analyses").select("*", count=CountMethod.exact)
     if ticker:
         query = query.eq("ticker", ticker)
+    if cik:
+        query = query.eq("cik", cik)
     if sic:
         query = query.eq("sic", sic)
     if owner_org:
@@ -229,17 +232,19 @@ async def list_analyses(
     sic: str | None = None,
     owner_org: str | None = None,
     q: str | None = None,
+    cik: str | None = None,
 ) -> tuple[list[AnalysisResponse], int]:
-    """List analyses ordered by creation date, optionally filtered by ticker, SEC industry
-    code, SEC review office, and `q` (ticker prefix or company-name substring). Filters AND.
+    """List analyses ordered by creation date, optionally filtered by ticker, unpadded CIK,
+    SEC industry code, SEC review office, and `q` (ticker prefix or company-name substring).
+    Filters AND.
 
     Served from `list_cache` when possible (roadmap 10.2). Every filter is part of the key:
     one missing would serve one filter's rows under another's."""
-    key = f"{limit}:{offset}:{ticker}:{sic}:{owner_org}:{q}"
+    key = f"{limit}:{offset}:{ticker}:{cik}:{sic}:{owner_org}:{q}"
     cached = list_cache.get(key)
     if cached is None:
         cached = await asyncio.to_thread(
-            _list_analyses_sync, limit, offset, ticker, sic, owner_org, q
+            _list_analyses_sync, limit, offset, ticker, sic, owner_org, q, cik
         )
         list_cache.set(key, cached)
     analyses, total = cached

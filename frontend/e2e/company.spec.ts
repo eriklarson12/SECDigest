@@ -618,3 +618,49 @@ test("a rank names its XBRL tag as a quiet provenance line", async ({ page }) =>
   const box = await tag.boundingBox();
   expect(box!.x + box!.width).toBeLessThanOrEqual(375);
 });
+
+test("a company with two tickers shows one history", async ({ page }) => {
+  // GOOG and GOOGL are one company (CIK 1652044). A 10-K analyzed from /company/GOOG is
+  // stored as GOOG; /company/GOOGL reads its history by CIK, so it lists there too and the
+  // filing row opens it rather than offering to analyze it again.
+  const GOOGL = { cik: "1652044", ticker: "GOOGL", name: "Alphabet Inc." };
+  const FILING = {
+    accession_number: "0001652044-26-000011",
+    form_type: "10-K",
+    filing_date: "2026-02-04",
+    primary_document: "goog-20251231.htm",
+    primary_doc_description: "10-K",
+    items: [] as string[],
+  };
+  const STORED_AS_GOOG = {
+    ...ANALYSIS,
+    id: 7,
+    accession_number: "000165204426000011",
+    cik: GOOGL.cik,
+    ticker: "GOOG",
+    company_name: GOOGL.name,
+    form_type: "10-K",
+    filing_date: "2026-02-04",
+  };
+  await mockApi(page);
+  await page.route("**/api/companies/search*", (route) =>
+    route.fulfill({ json: [GOOGL] }),
+  );
+  await page.route("**/api/filings/**", (route) =>
+    route.fulfill({ json: [FILING] }),
+  );
+  await page.route("**/api/analysis*", (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const cik = new URL(route.request().url()).searchParams.get("cik");
+    const analyses = cik === GOOGL.cik ? [STORED_AS_GOOG] : [];
+    return route.fulfill({ json: { analyses, total: analyses.length } });
+  });
+  await page.goto("/company/GOOGL");
+
+  const section = page.getByRole("region", { name: "Past analyses" });
+  await expect(section.getByRole("link", { name: "Feb 4, 2026" })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "View analysis of 10-K filed Feb 4, 2026" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Analyze/ })).toHaveCount(0);
+});

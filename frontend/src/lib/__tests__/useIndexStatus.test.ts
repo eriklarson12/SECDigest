@@ -83,6 +83,27 @@ describe("subscribeIndexStatus", () => {
     expect(getIndexStatus).toHaveBeenCalledTimes(1);
   });
 
+  it("retries a failed poll after a backoff instead of freezing on it", async () => {
+    // One dropped request used to end the chain, leaving both cards on "indexing" until a reload.
+    getIndexStatus
+      .mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce(status("complete", 100));
+    const listener = vi.fn();
+
+    const stop = subscribeIndexStatus(7, listener);
+    await settle();
+    expect(listener).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(2 * POLL_MS - 1);
+    expect(getIndexStatus).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(getIndexStatus).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledWith(status("complete", 100));
+
+    stop();
+  });
+
   it("starts a fresh poll after a re-subscribe, as Strict Mode forces", async () => {
     getIndexStatus.mockResolvedValue(status("complete"));
     subscribeIndexStatus(4, vi.fn())();

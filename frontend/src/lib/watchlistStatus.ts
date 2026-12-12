@@ -44,7 +44,7 @@ export function loadWatchStatus(item: WatchItem): Promise<WatchStatus> {
 async function fetchStatus(item: WatchItem): Promise<WatchStatus> {
   const [filings, analyses] = await Promise.allSettled([
     getFilings(item.cik, "10-K,10-Q", 1),
-    listAnalyses(1, 0, item.ticker),
+    listAnalyses({ limit: 1, cik: item.cik }),
   ]);
 
   // A failed lookup is evicted rather than cached — otherwise one bad response

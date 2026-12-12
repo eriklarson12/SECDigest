@@ -31,12 +31,14 @@ TABLE = "Net income 18,164 62,647 35,291 92,902 70,623 135,281 Adjustments 1,775
 SIGNATURE = "thereunto duly authorized. CAPITAL ONE FINANCIAL CORPORATION By: /s/ Andrew Young"
 
 
-def analysis(accession, form_type="10-Q", filing_date="2026-07-31", id=1, expected=None):
+def analysis(
+    accession, form_type="10-Q", filing_date="2026-07-31", id=1, expected=None, ticker="AAPL"
+):
     return AnalysisResponse(
         id=id,
         accession_number=accession,
         cik="320193",
-        ticker="AAPL",
+        ticker=ticker,
         company_name="Apple Inc.",
         form_type=form_type,
         filing_date=filing_date,
@@ -47,7 +49,13 @@ def analysis(accession, form_type="10-Q", filing_date="2026-07-31", id=1, expect
 
 
 def from_fixture(row, id):
-    return analysis(row["accession_number"], row["form_type"], row["filing_date"], id=id)
+    return analysis(
+        row["accession_number"],
+        row["form_type"],
+        row["filing_date"],
+        id=id,
+        ticker=row.get("ticker", "AAPL"),
+    )
 
 
 # --- the prior rule, pinned to the fixture the frontend shares ---
@@ -263,7 +271,8 @@ def stored(monkeypatch):
     async def by_id(analysis_id):
         return SUBJECT if analysis_id == 1 else None
 
-    async def list_analyses(limit=20, offset=0, ticker=None, sic=None, owner_org=None):
+    async def list_analyses(limit=20, offset=0, ticker=None, sic=None, owner_org=None, cik=None):
+        state["history_filter"] = {"ticker": ticker, "cik": cik}
         return state["history"], len(state["history"])
 
     async def status_for(accession_number, chunks_expected=None):
@@ -291,6 +300,17 @@ def stored(monkeypatch):
 
 def test_drift_404s_for_an_unknown_analysis(stored):
     assert client.get("/api/analysis/99/drift").status_code == 404
+
+
+def test_drift_reads_the_companys_history_by_cik(stored):
+    """A prior stored under the company's other ticker (GOOG beside GOOGL, FB before META)
+    is still its prior: the history read is keyed on the CIK, not the ticker."""
+    stored["history"] = [SUBJECT, PRIOR.model_copy(update={"ticker": "FB"})]
+
+    body = client.get("/api/analysis/1/drift").json()
+
+    assert stored["history_filter"] == {"ticker": None, "cik": "320193"}
+    assert body["prior_analysis_id"] == PRIOR.id
 
 
 def test_drift_without_a_same_form_prior_is_no_prior(stored):

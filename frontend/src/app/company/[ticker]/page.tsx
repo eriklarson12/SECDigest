@@ -83,8 +83,8 @@ const JUMP_LINKS = [
 ];
 
 /** The red-flag panel's text flags come from the newest analysis, so they land with the rows. */
-async function loadHistory(ticker: string): Promise<History> {
-  const res = await listAnalyses(12, 0, ticker);
+async function loadHistory(cik: string): Promise<History> {
+  const res = await listAnalyses({ limit: 12, cik });
   // The API orders by analysis time; a company's own list reads by filing date.
   const analyses = [...res.analyses].sort((a, b) =>
     (b.filing_date ?? "").localeCompare(a.filing_date ?? ""),
@@ -143,7 +143,7 @@ export default function CompanyPage({
     "Failed to load the industry",
   );
   const history = useSection(
-    company?.ticker ?? null,
+    company?.cik ?? null,
     loadHistory,
     NO_HISTORY,
     "Failed to load analyses",

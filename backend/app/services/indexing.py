@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -28,15 +29,26 @@ class IndexStatus:
     chunks_total: int
 
 
+# An "indexing" record with no live job is stale once it is this old. It covers the gap
+# between mark_scheduled and a background task starting after the JSON response is sent.
+_SCHEDULE_GRACE = 60.0
+
 _pacer = embeddings.TokenPacer()
 _lock = asyncio.Lock()
 _status: dict[str, IndexStatus] = {}
+# Kept beside _status rather than on IndexStatus, which is frozen and returned to the router.
+_scheduled_at: dict[str, float] = {}
+# Jobs entered, including those queued behind _lock: a queued job is live.
+_running: set[str] = set()
+_clock = time.monotonic
 
 
 def reset() -> None:
     """Clear process state — test seam, since these singletons outlive a test."""
     global _pacer, _lock
     _status.clear()
+    _scheduled_at.clear()
+    _running.clear()
     _pacer = embeddings.TokenPacer()
     _lock = asyncio.Lock()
 
@@ -45,11 +57,20 @@ def mark_scheduled(accession_number: str, chunks_total: int) -> None:
     """Record a filing as queued *before* the response returns.
     BackgroundTasks only start once the response is sent; without this the first poll would wrongly report "unavailable"."""
     _status[accession_number] = IndexStatus(INDEXING, 0, chunks_total)
+    _scheduled_at[accession_number] = _clock()
 
 
 async def run_index(accession_number: str, filing_text: str) -> None:
     """Index one filing to completion. Never raises — nobody is listening.
     Serialized on `_lock` and paced by `_pacer`; `resume=True` tops up a filing left partial by an earlier attempt."""
+    _running.add(accession_number)
+    try:
+        await _run_index(accession_number, filing_text)
+    finally:
+        _running.discard(accession_number)
+
+
+async def _run_index(accession_number: str, filing_text: str) -> None:
     async with _lock:
         try:
             await embeddings.index_filing(
@@ -68,6 +89,9 @@ async def run_index(accession_number: str, filing_text: str) -> None:
             logger.warning(
                 "Could not read chunk count for %s", accession_number, exc_info=True
             )
+            # Left in place, the "indexing" record would outlive the job; without it the
+            # next poll reads the stored count against chunks_expected.
+            _status.pop(accession_number, None)
             return
 
     record = _status.get(accession_number)
@@ -114,7 +138,13 @@ async def status_for(
     record = _status.get(accession_number)
 
     if record is not None and record.state == INDEXING:
-        return replace(record, chunks_indexed=indexed)
+        if not _is_stale(accession_number):
+            return replace(record, chunks_indexed=indexed)
+        # No job behind it, so it would read "indexing" until a restart and hide the Ask
+        # card's repair button. The stored count is the truth.
+        _status.pop(accession_number, None)
+        _scheduled_at.pop(accession_number, None)
+        record = None
 
     # Nothing scheduled in this process: a pre-feature analysis, or one whose record a restart
     # cleared. Fall back to the stored total; without one, what's indexed is all we can claim.
@@ -122,3 +152,10 @@ async def status_for(
     if not indexed:
         return IndexStatus(UNAVAILABLE, 0, total)
     return IndexStatus(COMPLETE if indexed >= total else PARTIAL, indexed, total)
+
+
+def _is_stale(accession_number: str) -> bool:
+    if accession_number in _running:
+        return False
+    scheduled = _scheduled_at.get(accession_number)
+    return scheduled is not None and _clock() - scheduled > _SCHEDULE_GRACE
