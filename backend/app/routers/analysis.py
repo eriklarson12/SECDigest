@@ -417,10 +417,15 @@ async def ask_filing(
     request: Request, response: Response, analysis_id: int, payload: AskRequest
 ):
     """Answer a question from the filing's own text: embeds the question, retrieves nearest chunks, Gemini answers from those only.
-    Zero matches → 404, covering both a pre-Q&A analysis (permanently empty) and an index still in progress — use /index-status to tell them apart."""
+    No stored chunks → 404 before any quota is spent, covering both a pre-Q&A analysis (permanently empty) and an index still in progress — use /index-status to tell them apart.
+    Zero matches after retrieval is the same 404."""
     analysis = await database.get_by_id(analysis_id)
     if not analysis:
         raise HTTPException(status_code=404, detail="Analysis not found")
+    if await database.chunk_count(analysis.accession_number) == 0:
+        raise HTTPException(
+            status_code=404, detail="Q&A isn't available for this filing"
+        )
 
     # Two Gemini calls per question — spend a unit of the shared daily budget
     await require_quota()

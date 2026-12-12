@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError
 from postgrest.types import CountMethod
 
+from app import quota
 from app.config import settings
 from app.main import app
 from app.models.schemas import AnalysisRequest, Filing
@@ -656,6 +657,9 @@ def mock_ask(monkeypatch, stored_analysis_row):
         calls["k"] = k
         return MATCHES
 
+    async def chunks_stored(accession_number):
+        return len(MATCHES)
+
     async def scale_chunks_ok(accession_number, near_chunk_index, limit=3):
         calls["scale_anchor"] = near_chunk_index
         return ["(amounts in millions, except per share data)"]
@@ -668,6 +672,7 @@ def mock_ask(monkeypatch, stored_analysis_row):
     monkeypatch.setattr(database, "get_by_id", get_row)
     monkeypatch.setattr(database, "increment_daily_usage", quota_ok)
     monkeypatch.setattr(embeddings, "embed_texts", embed_ok)
+    monkeypatch.setattr(database, "chunk_count", chunks_stored)
     monkeypatch.setattr(database, "match_chunks", match_ok)
     monkeypatch.setattr(database, "find_scale_chunks", scale_chunks_ok)
     monkeypatch.setattr(analysis_router, "answer_question", answer_ok)
@@ -770,8 +775,61 @@ def test_ask_unknown_analysis_is_404(monkeypatch, mock_ask):
     assert resp.json()["detail"] == "Analysis not found"
 
 
-def test_ask_without_chunks_is_404(monkeypatch, mock_ask):
-    """Filings analyzed before 5.1 shipped have no chunks."""
+def _refuse_spending(monkeypatch) -> list[str]:
+    """Raise on any spend, and record it: a raise alone would read as the same 500."""
+    spent: list[str] = []
+
+    def refusing(name):
+        async def spend(*args, **kwargs):
+            spent.append(name)
+            raise AssertionError(f"{name} called before learning the filing has no chunks")
+
+        return spend
+
+    monkeypatch.setattr(quota, "try_consume", refusing("try_consume"))
+    monkeypatch.setattr(embeddings, "embed_texts", refusing("embed_texts"))
+    return spent
+
+
+def test_ask_without_chunks_is_404_before_spending(monkeypatch, mock_ask):
+    """Filings analyzed before 5.1 shipped have no chunks, and every question on one used to cost a unit (roadmap 19.5)."""
+
+    async def no_chunks(accession_number):
+        return 0
+
+    monkeypatch.setattr(database, "chunk_count", no_chunks)
+    spent = _refuse_spending(monkeypatch)
+    resp = client.post("/api/analysis/1/ask", json={"question": "What drove revenue?"})
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Q&A isn't available for this filing"
+    assert spent == []
+
+
+def test_ask_with_one_chunk_answers(monkeypatch, mock_ask):
+    async def one_chunk(accession_number):
+        return 1
+
+    monkeypatch.setattr(database, "chunk_count", one_chunk)
+    resp = client.post("/api/analysis/1/ask", json={"question": "What drove revenue?"})
+    assert resp.status_code == 200
+    assert resp.json()["answer"] == "Revenue grew on iPhone demand (excerpt 1)."
+    assert mock_ask["quota"] == 1
+
+
+def test_ask_chunk_count_failure_is_500_before_spending(monkeypatch, mock_ask):
+    async def count_fails(accession_number):
+        raise RuntimeError("supabase down")
+
+    monkeypatch.setattr(database, "chunk_count", count_fails)
+    spent = _refuse_spending(monkeypatch)
+    resp = client.post("/api/analysis/1/ask", json={"question": "What drove revenue?"})
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "Internal server error"}
+    assert spent == []
+
+
+def test_ask_without_matches_is_404(monkeypatch, mock_ask):
+    """Chunks stored but none retrieved still answers the same 404."""
 
     async def no_matches(accession_number, embedding, k):
         return []
