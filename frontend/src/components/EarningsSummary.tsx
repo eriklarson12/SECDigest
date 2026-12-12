@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { ExternalLink, FileText } from "lucide-react";
-import { ApiError, summarizeEarnings } from "@/lib/api";
+import { summarizeEarnings } from "@/lib/api";
 import { FOOTNOTE, buttonLabel, failureCopy } from "@/lib/earnings";
 import { edgarDocumentUrl } from "@/lib/edgar";
 import type { EarningsSummary as Summary } from "@/lib/types";
@@ -46,12 +46,7 @@ export default function EarningsSummary({
         setPending(false);
       })
       .catch((e) => {
-        setError(
-          failureCopy(
-            e instanceof ApiError ? e.status : null,
-            e instanceof Error ? e.message : null,
-          ),
-        );
+        setError(failureCopy(e instanceof Error ? e.message : null));
         setPending(false);
       });
   }

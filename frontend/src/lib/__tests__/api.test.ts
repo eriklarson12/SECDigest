@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  askCompany,
   askFiling,
   companyFeedUrl,
   getAnalysis,
+  getFilings,
   getIndexStatus,
   listAnalyses,
   reindexFiling,
+  summarizeEarnings,
   watchlistFeedUrl,
 } from "@/lib/api";
 
@@ -76,6 +79,22 @@ describe("error mapping (users never see raw backend errors)", () => {
     });
   });
 
+  it("tells a spent daily cap (Retry-After: 3600) to come back tomorrow", async () => {
+    mockFetchStatus(503, {}, { "Retry-After": "3600" });
+    await expect(getAnalysis(1)).rejects.toMatchObject({
+      status: 503,
+      message: "Daily analysis capacity reached — try again tomorrow.",
+    });
+  });
+
+  it("keeps the minute copy for Gemini's per-minute limit (Retry-After: 60)", async () => {
+    mockFetchStatus(503, {}, { "Retry-After": "60" });
+    await expect(getAnalysis(1)).rejects.toMatchObject({
+      status: 503,
+      message: "Analysis service is at capacity — try again in a minute.",
+    });
+  });
+
   it("passes through a 422 detail string from the backend", async () => {
     mockFetchStatus(422, { detail: "Invalid ticker format" });
     await expect(getAnalysis(1)).rejects.toMatchObject({
@@ -99,6 +118,59 @@ describe("error mapping (users never see raw backend errors)", () => {
   it("throws ApiError instances", async () => {
     mockFetchStatus(500);
     await expect(getAnalysis(1)).rejects.toBeInstanceOf(ApiError);
+  });
+});
+
+describe("per-endpoint copy (roadmap 19.6)", () => {
+  it("names the analysis on getAnalysis's 404", async () => {
+    mockFetchStatus(404, { detail: "Analysis not found" });
+    await expect(getAnalysis(1)).rejects.toMatchObject({
+      status: 404,
+      message: "That analysis could not be found.",
+    });
+  });
+
+  it("says SEC has no filings on getFilings's 404, never 'analysis'", async () => {
+    mockFetchStatus(404, { detail: "Company not found" });
+    await expect(getFilings("1")).rejects.toMatchObject({
+      status: 404,
+      message: "SEC has no filings for this company.",
+    });
+  });
+
+  it("gives askCompany and summarizeEarnings their own 404", async () => {
+    mockFetchStatus(404);
+    await expect(askCompany("320193", "What changed?")).rejects.toMatchObject({
+      message: "Asking across filings needs at least two indexed filings.",
+    });
+    await expect(summarizeEarnings("320193", "000032019326000068")).rejects.toMatchObject({
+      message: "This release can't be summarized.",
+    });
+  });
+
+  it("tells a spent summary budget to come back tomorrow", async () => {
+    mockFetchStatus(503, {}, { "Retry-After": "3600" });
+    await expect(summarizeEarnings("320193", "000032019326000068")).rejects.toMatchObject({
+      status: 503,
+      message: "Daily analysis capacity reached — try again tomorrow.",
+    });
+  });
+
+  it("lets an endpoint's override beat the 503 default", async () => {
+    // reindex's 503 is the embedding budget, not the analysis cap, whatever the wait says
+    mockFetchStatus(503, {}, { "Retry-After": "3600" });
+    await expect(reindexFiling(1)).rejects.toMatchObject({
+      status: 503,
+      message: "Daily indexing budget spent — this filing can be indexed tomorrow.",
+    });
+  });
+
+  it("falls back to a neutral 404 where an endpoint names none", async () => {
+    mockFetchStatus(404);
+    await expect(getIndexStatus(1)).rejects.toMatchObject({
+      status: 404,
+      message: "That could not be found.",
+    });
   });
 });
 

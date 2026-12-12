@@ -273,6 +273,9 @@ def test_both_ask_routes_share_one_rate_limit(monkeypatch, mock_company_ask, sto
     async def get_row(analysis_id):
         return stored_analysis_row
 
+    async def one_chunk(accession_number):
+        return 1
+
     async def match_one(accession_number, embedding, k):
         return [{"chunk_index": 1, "content": "c"}]
 
@@ -280,6 +283,7 @@ def test_both_ask_routes_share_one_rate_limit(monkeypatch, mock_company_ask, sto
         return "answer (excerpt 1)"
 
     monkeypatch.setattr(database, "get_by_id", get_row)
+    monkeypatch.setattr(database, "chunk_count", one_chunk)
     monkeypatch.setattr(database, "match_chunks", match_one)
     monkeypatch.setattr(analysis_router, "answer_question", answer)
 
