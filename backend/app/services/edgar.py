@@ -5,12 +5,20 @@ import logging
 import re
 import time
 import warnings
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 import httpx
 from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
-from app.cache import insiders_cache, pay_cache, peers_cache, profile_cache
+from app.cache import (
+    insiders_cache,
+    pay_cache,
+    peers_cache,
+    profile_cache,
+    single_flight,
+    submissions_cache,
+)
 from app.config import settings
 from app.metrics import EDGAR_PACE_WAIT, EDGAR_REQUESTS, EDGAR_SKIPPED, edgar_status
 from app.models.schemas import (
@@ -274,28 +282,76 @@ def _parse_items(raw: object) -> list[str]:
     return sorted({code.strip() for code in raw.split(",") if code.strip()})
 
 
+@dataclass(frozen=True)
+class _Recent:
+    """The six `filings.recent` columns the app reads, plus the parsed profile. This, never the
+    body or the parsed dict, is what `submissions_cache` holds (sizes in app/cache.py)."""
+
+    form: tuple[str, ...]
+    accession_number: tuple[str, ...]
+    filing_date: tuple[str, ...]
+    primary_document: tuple[str, ...]
+    primary_doc_description: tuple[str, ...]
+    items: tuple[str, ...]
+    profile: CompanyProfile
+
+
+def _shared(column: list) -> tuple:
+    """One string object per distinct value. JSON decoding allocates every cell afresh, and
+    JPM's 26,572 rows carry 26 forms and 249 dates: this halves its entry."""
+    seen: dict[str, str] = {}
+    return tuple(seen.setdefault(v, v) if isinstance(v, str) else v for v in column)
+
+
+def _parse_recent(padded_cik: str, data: dict) -> _Recent:
+    recent = data.get("filings", {}).get("recent", {})
+    return _Recent(
+        form=_shared(recent.get("form", [])),
+        accession_number=tuple(recent.get("accessionNumber", [])),
+        filing_date=_shared(recent.get("filingDate", [])),
+        primary_document=tuple(recent.get("primaryDocument", [])),
+        primary_doc_description=_shared(recent.get("primaryDocDescription", [])),
+        items=_shared(recent.get("items", [])),
+        profile=_parse_company_profile(padded_cik, data),
+    )
+
+
+_submissions_inflight: dict[str, asyncio.Task[_Recent]] = {}
+
+
+async def _fetch_submissions(padded_cik: str) -> _Recent:
+    resp = await _get_with_retry(_SUBMISSIONS_URL.format(cik=padded_cik), timeout=30)
+    recent = _parse_recent(padded_cik, resp.json())
+    submissions_cache.set(padded_cik, recent)
+    return recent
+
+
+async def _submissions(cik: str) -> _Recent:
+    """One download per company per 15 minutes, whatever forms and limit the callers ask for.
+    Single-flight, so a cold company page's concurrent reads share one request."""
+    padded_cik = pad_cik(cik)
+    cached = submissions_cache.get(padded_cik)
+    if cached is not None:
+        return cached
+    return await single_flight(
+        _submissions_inflight, padded_cik, lambda: _fetch_submissions(padded_cik)
+    )
+
+
 async def get_filings(
     cik: str,
     form_types: list[str] | None = None,
     limit: int = 10,
 ) -> list[Filing]:
-    padded_cik = pad_cik(cik)
-    url = _SUBMISSIONS_URL.format(cik=padded_cik)
-
-    resp = await _get_with_retry(url, timeout=30)
-    data = resp.json()
+    recent = await _submissions(cik)
 
     # Free ride: this document is already parsed and the classification is a few strings of
     # it. Keeping them here is what makes the analysis pipeline's profile lookup cost nothing.
-    profile_cache.set(padded_cik, _parse_company_profile(padded_cik, data))
+    profile_cache.set(pad_cik(cik), recent.profile)
 
-    recent = data.get("filings", {}).get("recent", {})
-    forms = recent.get("form", [])
-    accessions = recent.get("accessionNumber", [])
-    dates = recent.get("filingDate", [])
-    primary_docs = recent.get("primaryDocument", [])
-    primary_descs = recent.get("primaryDocDescription", [])
-    item_codes = recent.get("items", [])
+    forms = recent.form
+    primary_descs = recent.primary_doc_description
+    item_codes = recent.items
 
     if form_types:
         allowed = {ft.upper() for ft in form_types}
@@ -308,10 +364,10 @@ async def get_filings(
             continue
         filings.append(
             Filing(
-                accession_number=accessions[i],
+                accession_number=recent.accession_number[i],
                 form_type=forms[i],
-                filing_date=dates[i],
-                primary_document=primary_docs[i],
+                filing_date=recent.filing_date[i],
+                primary_document=recent.primary_document[i],
                 primary_doc_description=primary_descs[i] if i < len(primary_descs) else None,
                 items=_parse_items(item_codes[i] if i < len(item_codes) else ""),
             )
@@ -355,8 +411,7 @@ async def get_company_profile(cik: str) -> CompanyProfile:
     if cached is not None:
         return cached
 
-    resp = await _get_with_retry(_SUBMISSIONS_URL.format(cik=padded_cik), timeout=30)
-    profile = _parse_company_profile(padded_cik, resp.json())
+    profile = (await _submissions(cik)).profile
     profile_cache.set(padded_cik, profile)
     return profile
 

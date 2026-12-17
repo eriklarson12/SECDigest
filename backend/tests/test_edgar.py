@@ -492,6 +492,70 @@ async def test_profile_cache_keys_on_padded_cik(submissions_json):
     assert route.call_count == 1
 
 
+# --- One submissions download per company (roadmap 19.7) ---
+
+
+def _every_submissions_reader(cik="320193"):
+    return [
+        edgar.get_filings(cik, ["10-K", "10-Q"]),
+        edgar.get_filings(cik, ["8-K"], 100),
+        edgar.get_company_profile(cik),
+        edgar.get_insider_activity(cik),
+        edgar.get_pay_versus_performance(cik),
+    ]
+
+
+@respx.mock
+async def test_every_reader_shares_one_submissions_download(submissions_json):
+    """A cold company page asks four shapes of one document; each used to download it."""
+    route = respx.get(SUBMISSIONS_URL).mock(
+        return_value=httpx.Response(200, json=submissions_json)
+    )
+    for read in _every_submissions_reader():
+        await read
+    assert route.call_count == 1
+    assert len(respx.calls) == 1
+
+
+@respx.mock
+async def test_concurrent_readers_share_one_submissions_download(submissions_json):
+    async def slow(request):
+        # An instant mock lets each reader finish, and fill the cache, before the next starts.
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json=submissions_json)
+
+    route = respx.get(SUBMISSIONS_URL).mock(side_effect=slow)
+    periodic, events, profile, insiders, pay = await asyncio.gather(*_every_submissions_reader())
+    assert route.call_count == 1
+    assert [f.form_type for f in periodic] == ["10-Q", "10-K"]
+    assert [f.items for f in events] == [["2.02", "9.01"]]
+    assert profile.sic == "3571"
+    assert insiders.filings_scanned == 0
+    assert pay.accession_number is None
+
+
+@respx.mock
+async def test_a_failed_submissions_read_is_not_cached(submissions_json):
+    """Three 503s spend _get_with_retry's attempts, so the first call fails outright."""
+    route = respx.get(SUBMISSIONS_URL).mock(
+        side_effect=[httpx.Response(503)] * 3 + [httpx.Response(200, json=submissions_json)]
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await edgar.get_filings("320193")
+    assert len(await edgar.get_filings("320193")) == 2
+    assert route.call_count == 4
+
+
+@respx.mock
+async def test_padded_and_unpadded_ciks_share_one_submissions_entry(submissions_json):
+    route = respx.get(SUBMISSIONS_URL).mock(
+        return_value=httpx.Response(200, json=submissions_json)
+    )
+    await edgar.get_filings("320193")
+    await edgar.get_filings("0000320193", ["8-K"])
+    assert route.call_count == 1
+
+
 # --- Peer discovery (roadmap 8.3) ---
 
 def _peers_url(start=0, sic="3674"):

@@ -243,10 +243,11 @@ async def list_analyses(
     key = f"{limit}:{offset}:{ticker}:{cik}:{sic}:{owner_org}:{q}"
     cached = list_cache.get(key)
     if cached is None:
+        generation = list_cache.generation()
         cached = await asyncio.to_thread(
             _list_analyses_sync, limit, offset, ticker, sic, owner_org, q, cik
         )
-        list_cache.set(key, cached)
+        list_cache.set(key, cached, generation=generation)
     analyses, total = cached
     # A copy, so a caller that mutates the list cannot corrupt the cached entry.
     return list(analyses), total
@@ -766,8 +767,9 @@ async def list_earnings_summaries(cik: str) -> list[EarningsSummary]:
     cached = earnings_cache.get(cik)
     if cached is not None:
         return cached
+    generation = earnings_cache.generation()
     summaries = await asyncio.to_thread(_list_earnings_summaries_sync, cik)
-    earnings_cache.set(cik, summaries)
+    earnings_cache.set(cik, summaries, generation=generation)
     return summaries
 
 
