@@ -69,6 +69,13 @@ filings_cache = TTLCache(ttl_seconds=900, max_entries=500)
 # writes from *another* process — the backfill scripts — and not what keeps it fresh.
 list_cache = TTLCache(ttl_seconds=60, max_entries=200)
 financials_cache = TTLCache(ttl_seconds=3600, max_entries=500)
+# EDGAR's submissions document (roadmap 19.7), keyed on the padded CIK, holding `edgar._Recent`:
+# six columns of `filings.recent` as tuples plus the parsed profile. Never the body (4.65 MB for
+# JPM) or the parsed dict (18.4 MB). JPM's entry measured 4.53 MB under tracemalloc on 2026-12-17,
+# for 26,572 rows covering one year, so 14 entries stay under 64 MB. A filer with ~1,000 rows is
+# a small fraction of that. Every caller of get_filings and get_company_profile reads through it,
+# so a cold company page costs one download instead of four.
+submissions_cache = TTLCache(ttl_seconds=900, max_entries=14)
 # Holds the parsed CompanyProfile, never the submissions body it came from: those run to
 # 4.4 MB decompressed for a prolific filer like JPM, and 500 of them would not fit the dyno.
 # A day is safe — a filer's SIC changes on the order of never.

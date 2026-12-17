@@ -17,6 +17,7 @@ from app.cache import (
     pay_cache,
     peers_cache,
     profile_cache,
+    submissions_cache,
     unstored_cache,
 )
 from app.models.schemas import AnalysisResponse, CompanyProfile, CompanySearchResult, Filing
@@ -49,6 +50,7 @@ def reset_edgar_state(monkeypatch):
     monkeypatch.setattr(edgar, "_MIN_INTERVAL", 0.0)
     monkeypatch.setattr(edgar, "_next_slot", 0.0)
     monkeypatch.setattr(edgar, "_blocked_until", 0.0)
+    monkeypatch.setattr(edgar, "_submissions_inflight", {})
     yield
 
 
@@ -110,6 +112,7 @@ def reset_limits():
     list_cache.clear()
     financials_cache.clear()
     profile_cache.clear()
+    submissions_cache.clear()
     peers_cache.clear()
     frames_cache.clear()
     company_facts_cache.clear()

@@ -78,13 +78,15 @@ def test_second_identical_filings_request_served_from_cache(submissions_json):
 
 
 @respx.mock
-def test_different_params_miss_the_cache(submissions_json):
+def test_different_params_miss_the_cache_but_share_one_download(submissions_json):
     route = respx.get(SUBMISSIONS_URL).mock(
         return_value=httpx.Response(200, json=submissions_json)
     )
-    client.get("/api/filings/320193")
-    client.get("/api/filings/320193?limit=5")
-    assert route.call_count == 2
+    periodic = client.get("/api/filings/320193").json()
+    events = client.get("/api/filings/320193?form_type=8-K").json()
+    assert [f["form_type"] for f in periodic] == ["10-Q", "10-K"]
+    assert [f["form_type"] for f in events] == ["8-K"]
+    assert route.call_count == 1
 
 
 @respx.mock
