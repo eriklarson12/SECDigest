@@ -62,6 +62,25 @@ def test_clear():
     assert c.get("a") is None
 
 
+def test_a_stale_generation_set_is_dropped():
+    c = TTLCache(ttl_seconds=100, max_entries=10)
+    held = c.generation()
+    c.clear()
+    c.set("k", "old", generation=held)
+    assert c.get("k") is None
+    c.set("k", "new", generation=c.generation())
+    assert c.get("k") == "new"
+
+
+@pytest.mark.parametrize("invalidate", [lambda c: c.clear(), lambda c: c.discard("other")])
+def test_clear_and_discard_both_invalidate_a_held_generation(invalidate):
+    c = TTLCache(ttl_seconds=100, max_entries=10)
+    held = c.generation()
+    invalidate(c)
+    c.set("k", "v", generation=held)
+    assert c.get("k") is None
+
+
 # --- filings router integration ---
 
 @respx.mock

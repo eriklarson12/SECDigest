@@ -2,6 +2,7 @@ import httpx
 import pytest
 import respx
 
+from app.cache import earnings_cache, list_cache
 from app.config import settings
 from app.services import database
 
@@ -64,3 +65,32 @@ def test_the_supabase_client_keeps_http2_off():
         transport = c._transport
         assert isinstance(transport, database._ClockSkewRetry)
         assert transport._pool._http2 is False
+
+
+async def test_a_write_during_a_list_read_is_not_hidden_by_it(monkeypatch):
+    """The clear stands in for an insert landing while Supabase is still answering the read."""
+    calls = []
+
+    def read_across_a_write(*args):
+        calls.append(args)
+        list_cache.clear()
+        return [], 0
+
+    monkeypatch.setattr(database, "_list_analyses_sync", read_across_a_write)
+    await database.list_analyses()
+    await database.list_analyses()
+    assert len(calls) == 2
+
+
+async def test_a_write_during_an_earnings_read_is_not_hidden_by_it(monkeypatch):
+    calls = []
+
+    def read_across_a_write(cik):
+        calls.append(cik)
+        earnings_cache.discard(cik)
+        return []
+
+    monkeypatch.setattr(database, "_list_earnings_summaries_sync", read_across_a_write)
+    await database.list_earnings_summaries("320193")
+    await database.list_earnings_summaries("320193")
+    assert len(calls) == 2

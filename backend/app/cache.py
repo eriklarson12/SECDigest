@@ -17,6 +17,7 @@ class TTLCache:
         self._max = max_entries
         # dict preserves insertion order — oldest-inserted is evicted first
         self._data: dict[str, tuple[float, Any]] = {}
+        self._generation = 0
 
     def get(self, key: str) -> Any | None:
         item = self._data.get(key)
@@ -28,7 +29,14 @@ class TTLCache:
             return None
         return value
 
-    def set(self, key: str, value: Any) -> None:
+    def generation(self) -> int:
+        return self._generation
+
+    def set(self, key: str, value: Any, *, generation: int | None = None) -> None:
+        """With `generation` (read before the value was fetched), a `clear` or `discard` since
+        then drops the value instead: it was read before the write that invalidated it."""
+        if generation is not None and generation != self._generation:
+            return
         if key in self._data:
             del self._data[key]
         elif len(self._data) >= self._max:
@@ -37,10 +45,13 @@ class TTLCache:
 
     def discard(self, key: str) -> None:
         self._data.pop(key, None)
+        self._generation += 1
 
     def clear(self) -> None:
-        """Test hook (reset in tests/conftest.py)."""
+        """Drops every entry. Writers call it to invalidate `list_cache`, and conftest resets
+        every cache with it."""
         self._data.clear()
+        self._generation += 1
 
 
 async def single_flight(
@@ -65,8 +76,10 @@ filings_cache = TTLCache(ttl_seconds=900, max_entries=500)
 # database, not EDGAR: Supabase serializes concurrent reads, so a burst against /history
 # or /benchmark degraded linearly no matter what the client did. Every writer that can
 # change a listed row clears it (`database._create_analysis_sync`,
-# `_set_chunks_expected_sync`, `_set_company_profile_sync`), so the TTL is a backstop for
-# writes from *another* process — the backfill scripts — and not what keeps it fresh.
+# `_set_chunks_expected_sync`, `_set_company_profile_sync`, `_set_flags_sync`,
+# `_set_segments_sync`), so the TTL is a backstop for writes from *another* process — the
+# backfill scripts — and not what keeps it fresh. A read in flight across one of those
+# writes is not stored (roadmap 19.8: `TTLCache.set`'s `generation`).
 list_cache = TTLCache(ttl_seconds=60, max_entries=200)
 financials_cache = TTLCache(ttl_seconds=3600, max_entries=500)
 # EDGAR's submissions document (roadmap 19.7), keyed on the padded CIK, holding `edgar._Recent`:
