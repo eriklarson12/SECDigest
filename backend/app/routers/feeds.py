@@ -13,6 +13,7 @@ from app.config import settings
 from app.models.schemas import TICKER_RE, CompanySearchResult
 from app.ratelimit import limiter
 from app.routers.filings import cached_filings
+from app.routers.params import edgar_errors
 from app.services import edgar
 from app.services.feeds import (
     FEED_FORMS,
@@ -119,14 +120,8 @@ async def company_feed(request: Request, response: Response, ticker: str):
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
 
-    try:
+    with edgar_errors(not_found="Company not found"):
         entries = await _entries(company)
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise HTTPException(status_code=404, detail="Company not found")
-        raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
 
     return _atom(
         render_atom(

@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import re
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -8,23 +7,19 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from app.cache import financials_cache
 from app.models.schemas import FinancialsResponse
 from app.ratelimit import limiter
+from app.routers.params import CikPath
 from app.services import frames, xbrl
 
 logger = logging.getLogger(__name__)
-
-_CIK_RE = re.compile(r"^\d{1,10}$")
 
 router = APIRouter(prefix="/api/financials", tags=["financials"])
 
 
 @router.get("/{cik}", response_model=FinancialsResponse)
 @limiter.limit("30/minute")
-async def get_financials(request: Request, response: Response, cik: str):
+async def get_financials(request: Request, response: Response, cik: CikPath):
     """Exact annual + quarterly revenue/net income from SEC XBRL.
     An unknown CIK or untagged company returns empty series (200), which the frontend reads as "no trend available"."""
-    if not _CIK_RE.match(cik):
-        raise HTTPException(status_code=422, detail="Invalid CIK format")
-
     cached = financials_cache.get(cik)
     if cached is not None:
         return cached

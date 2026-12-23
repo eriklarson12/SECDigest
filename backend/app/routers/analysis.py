@@ -26,6 +26,7 @@ from app.cache import drift_cache
 from app.ratelimit import ask_limit, limiter
 from app.routers import analysis_pipeline
 from app.routers.llm_guards import llm_errors, require_quota
+from app.routers.params import valid_cik
 from app.services import (
     database,
     drift,
@@ -39,8 +40,6 @@ from app.services.excerpts import display_excerpt
 from app.services.llm import answer_question
 
 logger = logging.getLogger(__name__)
-
-_CIK_RE = re.compile(r"^\d{1,10}$")
 
 # Shorter than four digits only reaches here from a hand-edited URL; zfill below makes
 # it match, because EDGAR codes are zero-padded and 0700 is a real one.
@@ -119,10 +118,8 @@ async def list_analyses(
             raise HTTPException(status_code=422, detail="Invalid ticker format")
 
     if cik is not None:
-        if not _CIK_RE.match(cik):
-            raise HTTPException(status_code=422, detail="Invalid CIK format")
         # analyses.cik is unpadded, and both spellings share one list_cache entry.
-        cik = edgar.unpad_cik(cik)
+        cik = valid_cik(cik)
 
     if sic is not None:
         if not _SIC_RE.match(sic):

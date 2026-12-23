@@ -1,9 +1,8 @@
 import asyncio
 import logging
-import re
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from app.cache import ask_scope_cache
 from app.config import settings
@@ -24,14 +23,13 @@ from app.models.schemas import (
 from app.ratelimit import ask_limit, limiter
 from app.routers.filings import cached_filings
 from app.routers.llm_guards import llm_errors, require_quota
+from app.routers.params import AccessionPath, CikPath
 from app.services import database, earnings, edgar, embeddings, retrieval, units
 from app.services.excerpts import display_excerpt
 from app.services.llm import CompanyExcerpt, answer_company_question, summarize_earnings
 
 logger = logging.getLogger(__name__)
 
-_CIK_RE = re.compile(r"^\d{1,10}$")
-_ACCESSION_RE = re.compile(r"^\d{10}-?\d{2}-?\d{6}$")
 # The company page shows the newest ten 8-Ks (frontend `splitFilings`); only those can be summarized.
 _EARNINGS_SCAN_LIMIT = 10
 # /api/financials is limited to 30/minute and /benchmark seeds at most 10 companies,
@@ -53,12 +51,9 @@ async def search_companies(
 
 @router.get("/{cik}/profile", response_model=CompanyProfile)
 @limiter.limit("30/minute")
-async def get_company_profile(request: Request, response: Response, cik: str):
+async def get_company_profile(request: Request, response: Response, cik: CikPath):
     """The filer's SEC industry classification (SIC code + review office).
     A filer EDGAR never classified returns null fields (200), which the frontend reads as "no badge"."""
-    if not _CIK_RE.match(cik):
-        raise HTTPException(status_code=422, detail="Invalid CIK format")
-
     try:
         return await edgar.get_company_profile(cik)
     except Exception:
@@ -68,7 +63,7 @@ async def get_company_profile(request: Request, response: Response, cik: str):
 
 @router.get("/{cik}/peers", response_model=CompanyPeers)
 @limiter.limit("10/minute")
-async def get_company_peers(request: Request, response: Response, cik: str):
+async def get_company_peers(request: Request, response: Response, cik: CikPath):
     """Listed companies filed under the same SEC SIC as this one, most prominent first.
 
     Includes the requested company. Membership is the filer's own self-classification, which
@@ -77,9 +72,6 @@ async def get_company_peers(request: Request, response: Response, cik: str):
     A failing profile is a 502 like /profile, but a failing peer feed is a 200 with an empty
     list: those are different facts, and reporting "EDGAR is down" as "this filer has no
     industry" would be the same dishonesty the classification itself is labelled against."""
-    if not _CIK_RE.match(cik):
-        raise HTTPException(status_code=422, detail="Invalid CIK format")
-
     try:
         profile = await edgar.get_company_profile(cik)
     except Exception:
@@ -113,14 +105,11 @@ async def get_company_peers(request: Request, response: Response, cik: str):
 
 @router.get("/{cik}/insiders", response_model=InsiderActivity)
 @limiter.limit("10/minute")
-async def get_company_insiders(request: Request, response: Response, cik: str):
+async def get_company_insiders(request: Request, response: Response, cik: CikPath):
     """Open-market insider buys and sells from Form 4s filed in the last 90 days.
 
     A cold call costs up to 21 EDGAR requests, hence the peers-level limit. A Form 4 that fails
     to read is counted in `filings_failed`; only a failed submissions read is a 502."""
-    if not _CIK_RE.match(cik):
-        raise HTTPException(status_code=422, detail="Invalid CIK format")
-
     try:
         return await edgar.get_insider_activity(cik)
     except Exception:
@@ -130,25 +119,15 @@ async def get_company_insiders(request: Request, response: Response, cik: str):
 
 @router.get("/{cik}/pay", response_model=PayVersusPerformance)
 @limiter.limit("30/minute")
-async def get_company_pay(request: Request, response: Response, cik: str):
+async def get_company_pay(request: Request, response: Response, cik: CikPath):
     """CEO pay against shareholder return, from the newest proxy's tagged table (roadmap 15.1).
 
     A company with no proxy, or one whose proxy predates the tagging rule, gets empty `years`."""
-    if not _CIK_RE.match(cik):
-        raise HTTPException(status_code=422, detail="Invalid CIK format")
-
     try:
         return await edgar.get_pay_versus_performance(cik)
     except Exception:
         logger.warning("Pay versus performance lookup failed for CIK %s", cik, exc_info=True)
         raise HTTPException(status_code=502, detail="Failed to fetch executive pay from EDGAR")
-
-
-def _unpadded_cik(cik: str) -> str:
-    """422 on a malformed CIK; otherwise the unpadded form `analyses.cik` stores."""
-    if not _CIK_RE.match(cik):
-        raise HTTPException(status_code=422, detail="Invalid CIK format")
-    return edgar.unpad_cik(cik)
 
 
 def _scope_filing(row: dict) -> AskScopeFiling:
@@ -162,37 +141,35 @@ def _scope_filing(row: dict) -> AskScopeFiling:
 
 @router.get("/{cik}/ask-scope", response_model=AskScopeResponse)
 @limiter.limit("30/minute")
-async def get_ask_scope(request: Request, response: Response, cik: str):
+async def get_ask_scope(request: Request, response: Response, cik: CikPath):
     """The indexed filings a company-level question would search, newest first. Spends no quota.
     The company page renders the ask panel only when `eligible`, and links a lone filing to its own ask."""
-    key = _unpadded_cik(cik)
-    cached = ask_scope_cache.get(key)
+    cached = ask_scope_cache.get(cik)
     if cached is not None:
         return cached
 
     try:
-        rows = await database.company_indexed_filings(key, retrieval.MAX_FILINGS)
+        rows = await database.company_indexed_filings(cik, retrieval.MAX_FILINGS)
     except Exception:
-        logger.exception("Ask scope lookup failed for CIK %s", key)
+        logger.exception("Ask scope lookup failed for CIK %s", cik)
         raise HTTPException(status_code=502, detail="Failed to load the company's filings")
 
     scope = AskScopeResponse(
         filings=[_scope_filing(r) for r in rows], eligible=len(rows) >= 2
     )
-    ask_scope_cache.set(key, scope)
+    ask_scope_cache.set(cik, scope)
     return scope
 
 
 @router.post("/{cik}/ask", response_model=CompanyAskResponse)
 @ask_limit
-async def ask_company(request: Request, response: Response, cik: str, payload: AskRequest):
+async def ask_company(request: Request, response: Response, cik: CikPath, payload: AskRequest):
     """Answer a question across the company's latest indexed filings (roadmap 13.2).
     Fewer than two is a 404 before any quota is spent; a single filing is the per-filing ask's job."""
-    key = _unpadded_cik(cik)
     try:
-        rows = await database.company_indexed_filings(key, retrieval.MAX_FILINGS)
+        rows = await database.company_indexed_filings(cik, retrieval.MAX_FILINGS)
     except Exception:
-        logger.exception("Ask scope lookup failed for CIK %s", key)
+        logger.exception("Ask scope lookup failed for CIK %s", cik)
         raise HTTPException(status_code=502, detail="Failed to load the company's filings")
     if len(rows) < 2:
         raise HTTPException(
@@ -204,16 +181,16 @@ async def ask_company(request: Request, response: Response, cik: str, payload: A
     # Two Gemini calls per question, the same unit the per-filing ask spends.
     await require_quota()
 
-    with llm_errors("Question embedding failed for CIK %s", key):
+    with llm_errors("Question embedding failed for CIK %s", cik):
         [question_embedding] = await embeddings.embed_texts(
             [payload.question], embeddings.QUERY_TASK
         )
     try:
         candidates = await database.match_company_chunks(
-            key, question_embedding, retrieval.PER_FILING, retrieval.MAX_FILINGS
+            cik, question_embedding, retrieval.PER_FILING, retrieval.MAX_FILINGS
         )
     except Exception:
-        logger.exception("Chunk retrieval failed for CIK %s", key)
+        logger.exception("Chunk retrieval failed for CIK %s", cik)
         raise HTTPException(status_code=502, detail="LLM analysis failed")
 
     # A filing indexed between the two RPCs is not in `filings`; skip it rather than guess its label.
@@ -237,7 +214,7 @@ async def ask_company(request: Request, response: Response, cik: str, payload: A
         )
         for m in matches
     ]
-    with llm_errors("Company Q&A generation failed for CIK %s", key):
+    with llm_errors("Company Q&A generation failed for CIK %s", cik):
         answer = await answer_company_question(payload.question, excerpts)
 
     return CompanyAskResponse(
@@ -277,29 +254,36 @@ def _company_sources(
 
 @router.get("/{cik}/earnings", response_model=list[EarningsSummary])
 @limiter.limit("60/minute")
-async def list_earnings_summaries(request: Request, response: Response, cik: str):
+async def list_earnings_summaries(request: Request, response: Response, cik: CikPath):
     """Every stored earnings-release summary for the company, newest first (roadmap 15.3).
     Our own database only: it never calls EDGAR or the LLM."""
-    unpadded = _unpadded_cik(cik)
     try:
-        return await database.list_earnings_summaries(unpadded)
+        return await database.list_earnings_summaries(cik)
     except Exception:
         logger.warning("Earnings summary list failed for CIK %s", cik, exc_info=True)
         raise HTTPException(status_code=502, detail="Failed to load earnings summaries")
 
 
-# Out of the schema while dark, so the frontend contract has nothing to map. Shipping the UI
-# flips it to True alongside the `types.ts` interface and the `contract/map.mjs` entry.
-@router.get("/{cik}/loss-base-rate", response_model=LossBaseRate, include_in_schema=False)
-@limiter.limit("60/minute")
-async def get_loss_base_rate(request: Request, response: Response, cik: str):
-    """The stored net-loss base rate (roadmap 17.3). Our own database only; no model on the dyno.
-    Off by default: `LOSS_BASE_RATE_ENABLED` unset answers FastAPI's own 404, like `/metrics`."""
+def _loss_base_rate_enabled() -> None:
     if not settings.loss_base_rate_enabled:
         raise HTTPException(status_code=404, detail="Not Found")
-    unpadded = _unpadded_cik(cik)
+
+
+# Out of the schema while dark, so the frontend contract has nothing to map. Shipping the UI
+# flips it to True alongside the `types.ts` interface and the `contract/map.mjs` entry.
+# The flag is a route dependency because those run before `CikPath`: a dark route MUST NOT 422.
+@router.get(
+    "/{cik}/loss-base-rate",
+    response_model=LossBaseRate,
+    include_in_schema=False,
+    dependencies=[Depends(_loss_base_rate_enabled)],
+)
+@limiter.limit("60/minute")
+async def get_loss_base_rate(request: Request, response: Response, cik: CikPath):
+    """The stored net-loss base rate (roadmap 17.3). Our own database only; no model on the dyno.
+    Off by default: `LOSS_BASE_RATE_ENABLED` unset answers FastAPI's own 404, like `/metrics`."""
     try:
-        rate = await database.get_loss_base_rate(unpadded)
+        rate = await database.get_loss_base_rate(cik)
     except Exception:
         logger.warning("Loss base rate read failed for CIK %s", cik, exc_info=True)
         raise HTTPException(status_code=502, detail="Failed to load the net-loss base rate")
@@ -311,20 +295,15 @@ async def get_loss_base_rate(request: Request, response: Response, cik: str):
 @router.post("/{cik}/earnings/{accession}", response_model=EarningsSummary)
 @limiter.limit("6/minute")
 async def summarize_earnings_release(
-    request: Request, response: Response, cik: str, accession: str
+    request: Request, response: Response, cik: CikPath, accession: AccessionPath
 ):
     """Summarize one 8-K item 2.02 earnings release, once per release, ever.
 
     Cache-first like `POST /analysis`. The accession MUST be a 2.02 8-K among the company's
     newest ten, so the route cannot be pointed at an arbitrary document, and the daily quota is
     spent only after every free check has passed."""
-    unpadded = _unpadded_cik(cik)
-    if not _ACCESSION_RE.match(accession):
-        raise HTTPException(status_code=422, detail="Invalid accession number format")
-    dashless = accession.replace("-", "")
-
-    stored = await database.get_earnings_summary(dashless)
-    if stored and stored.cik == unpadded:
+    stored = await database.get_earnings_summary(accession)
+    if stored and stored.cik == cik:
         return stored
 
     try:
@@ -333,16 +312,16 @@ async def summarize_earnings_release(
         logger.warning("Filings lookup failed for CIK %s", cik, exc_info=True)
         raise HTTPException(status_code=502, detail="Failed to fetch filings from EDGAR")
     if not any(
-        f.accession_number.replace("-", "") == dashless and "2.02" in f.items for f in events
+        f.accession_number.replace("-", "") == accession and "2.02" in f.items for f in events
     ):
         raise HTTPException(
             status_code=404, detail="Not an earnings release in this company's recent filings"
         )
 
     try:
-        release = await edgar.fetch_earnings_release(cik, dashless)
+        release = await edgar.fetch_earnings_release(cik, accession)
     except httpx.HTTPError:
-        logger.warning("Earnings release fetch failed for %s", dashless, exc_info=True)
+        logger.warning("Earnings release fetch failed for %s", accession, exc_info=True)
         raise HTTPException(status_code=502, detail="Failed to fetch the release from EDGAR")
     if release is None:
         raise HTTPException(status_code=404, detail="No earnings release exhibit in this filing")
@@ -352,7 +331,7 @@ async def summarize_earnings_release(
 
     await require_quota()
 
-    with llm_errors("Earnings summary failed for %s", dashless):
+    with llm_errors("Earnings summary failed for %s", accession):
         extraction, model = await summarize_earnings(text)
 
     figures = earnings.keep_supported(extraction.figures, text)
@@ -361,13 +340,13 @@ async def summarize_earnings_release(
             "Dropped %d of %d unsupported figures for %s",
             len(extraction.figures) - len(figures),
             len(extraction.figures),
-            dashless,
+            accession,
         )
 
     return await database.create_earnings_summary(
         {
-            "accession_number": dashless,
-            "cik": unpadded,
+            "accession_number": accession,
+            "cik": cik,
             "document": document,
             "summary": extraction.summary,
             "figures": [f.model_dump() for f in figures],

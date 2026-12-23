@@ -232,6 +232,25 @@ async def test_concurrent_cold_callers_share_one_fetch_per_frame():
 
 # --- endpoint ---
 
+NET_INCOME = {
+    "units": {
+        "USD": [
+            {
+                "start": "2024-09-29",
+                "end": "2025-09-27",
+                "val": 112_010_000_000,
+                "accn": "0000320193-25-000079",
+                "fy": 2025,
+                "fp": "FY",
+                "form": "10-K",
+                "filed": "2025-10-31",
+                "frame": "CY2025",
+            }
+        ]
+    }
+}
+
+
 @respx.mock
 def test_financials_body_carries_percentiles():
     mock_cy2025()
@@ -244,6 +263,24 @@ def test_financials_body_carries_percentiles():
         "net_income",
         "operating_cash_flow",
     }
+
+
+@respx.mock
+def test_padded_and_unpadded_ciks_share_one_financials_entry():
+    """Roadmap 19.9: the raw path value was the cache key, and the body echoed it."""
+    mock_cy2025()
+    concepts = "https://data.sec.gov/api/xbrl/companyconcept"
+    respx.get(f"{concepts}/CIK{AAPL:010d}/us-gaap/NetIncomeLoss.json").mock(
+        return_value=httpx.Response(200, json=NET_INCOME)
+    )
+    respx.get(url__startswith=concepts).mock(return_value=httpx.Response(404))
+    padded = client.get(f"/api/financials/{AAPL:010d}").json()
+    requests = len(respx.calls)
+    assert padded["cik"] == str(AAPL)
+    assert padded["years"], "an empty table is never cached"
+
+    assert client.get(f"/api/financials/{AAPL}").json() == padded
+    assert len(respx.calls) == requests
 
 
 @respx.mock
