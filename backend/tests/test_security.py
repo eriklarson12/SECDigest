@@ -1,12 +1,16 @@
 import datetime
 
+import httpx
 import pytest
+from fastapi import HTTPException
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app import quota
 from app.config import settings
-from app.main import app
+from app.main import _ROUTERS, app
 from app.models.schemas import CompanyProfile
+from app.routers.params import edgar_errors, valid_accession, valid_cik
 from app.services import database, edgar
 
 
@@ -42,6 +46,77 @@ def test_docs_page_exempt_from_api_csp():
     assert "Content-Security-Policy" not in resp.headers
     # ...but still gets the base security headers
     assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+# --- path parameters (roadmap 19.9) ---
+
+_ROUTES = {
+    (method, route.path): route
+    for route in [*app.routes, *(route for router in _ROUTERS for route in router.routes)]
+    if isinstance(route, APIRoute)
+    for method in route.methods or ()
+}
+_CIK_ROUTES = [key for key in _ROUTES if "{cik}" in key[1]]
+
+
+def _dependencies(key):
+    return [dependency.call for dependency in _ROUTES[key].dependant.dependencies]
+
+
+def test_every_cik_route_is_collected():
+    """An empty parametrize list would pass by running nothing."""
+    assert ("GET", "/api/filings/{cik}") in _CIK_ROUTES
+    assert ("GET", "/api/financials/{cik}") in _CIK_ROUTES
+    assert ("POST", "/api/companies/{cik}/earnings/{accession}") in _CIK_ROUTES
+    assert len(_CIK_ROUTES) >= 11
+
+
+@pytest.mark.parametrize("key", _CIK_ROUTES, ids=" ".join)
+def test_every_cik_route_rejects_a_malformed_cik(monkeypatch, key):
+    monkeypatch.setattr(settings, "loss_base_rate_enabled", True)
+    method, path = key
+    assert valid_cik in _dependencies(key)
+    url = path.format(cik="abc", accession="000032019325000057")
+    resp = client.request(method, url, json={"question": "What changed?"})
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "Invalid CIK format"}
+
+
+@pytest.mark.parametrize("key", [k for k in _ROUTES if "{accession}" in k[1]], ids=" ".join)
+def test_every_accession_route_rejects_a_malformed_accession(key):
+    method, path = key
+    assert valid_accession in _dependencies(key)
+    resp = client.request(method, path.format(cik="320193", accession="not-one"))
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "Invalid accession number format"}
+
+
+def test_valid_params_come_back_in_their_stored_form():
+    assert valid_cik("0000320193") == valid_cik("320193") == "320193"
+    assert valid_accession("0000320193-25-000057") == "000032019325000057"
+
+
+def _status_error(status):
+    request = httpx.Request("GET", "https://data.sec.gov/x")
+    return httpx.HTTPStatusError(
+        "failed", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+@pytest.mark.parametrize(
+    "error, not_found, expected",
+    [
+        (_status_error(404), "Company not found", (404, "Company not found")),
+        (_status_error(404), None, (502, "Failed to fetch filings from EDGAR")),
+        (_status_error(500), "Company not found", (502, "Failed to fetch filings from EDGAR")),
+        (httpx.ConnectError("down"), "Company not found", (502, "Failed to fetch filings from EDGAR")),
+    ],
+)
+def test_edgar_errors_maps_each_failure(error, not_found, expected):
+    with pytest.raises(HTTPException) as caught:
+        with edgar_errors(not_found=not_found):
+            raise error
+    assert (caught.value.status_code, caught.value.detail) == expected
 
 
 # --- request body size limit ---

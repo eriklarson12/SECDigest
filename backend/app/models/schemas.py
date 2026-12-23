@@ -9,8 +9,8 @@ from pydantic import BaseModel, Field, field_validator
 
 # frontend/src/lib/ticker.ts mirrors this; test_schemas.py pins the match.
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
-_CIK_RE = re.compile(r"^\d{1,10}$")
-_ACCESSION_RE = re.compile(r"^\d{10}-?\d{2}-?\d{6}$")
+CIK_RE = re.compile(r"^\d{1,10}$")
+ACCESSION_RE = re.compile(r"^\d{10}-?\d{2}-?\d{6}$")
 _DOCUMENT_RE = re.compile(r"^[A-Za-z0-9._\-/]{1,255}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ALLOWED_FORM_TYPES = {"10-K", "10-Q", "10-K/A", "10-Q/A"}
@@ -308,7 +308,7 @@ class AnalysisRequest(BaseModel):
     @classmethod
     def validate_cik(cls, v: str) -> str:
         v = v.strip()
-        if not _CIK_RE.match(v):
+        if not CIK_RE.match(v):
             raise ValueError("Invalid CIK format")
         return v
 
@@ -316,7 +316,7 @@ class AnalysisRequest(BaseModel):
     @classmethod
     def validate_accession(cls, v: str) -> str:
         v = v.strip()
-        if not _ACCESSION_RE.match(v):
+        if not ACCESSION_RE.match(v):
             raise ValueError("Invalid accession number format")
         return v.replace("-", "")
 
