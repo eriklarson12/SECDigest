@@ -341,7 +341,7 @@ def stub_run(monkeypatch, tmp_path):
             outcome = remaining[len(set(attempted)) - 1]
             if isinstance(outcome, Exception):
                 raise outcome
-            return outcome
+            return outcome, "gemini-3.6-flash"
 
         monkeypatch.setattr(eval_extraction, "load_golden", lambda: entries)
         monkeypatch.setattr(eval_extraction, "analyze_filing", analyze)
@@ -417,7 +417,7 @@ async def test_run_disables_the_fallback_model_and_restores_it(stub_run, monkeyp
 
     async def record_fallback(filing_text, form_type, company_name, ticker):
         seen.append(settings.gemini_fallback_model)
-        return _good_analysis()
+        return _good_analysis(), "gemini-3.6-flash"
 
     from evals import eval_extraction
 
@@ -565,7 +565,7 @@ async def test_a_503_is_metered_because_the_model_already_read_the_filing(monkey
         attempts.append(clock[0])
         if len(attempts) == 1:
             raise LLMOverloadedError("model overloaded")
-        return _good_analysis()
+        return _good_analysis(), "gemini-3.6-flash"
 
     monkeypatch.setattr(eval_extraction, "analyze_filing", analyze)
 

@@ -119,6 +119,7 @@ def _row_to_response(row: dict) -> AnalysisResponse:
         owner_org=row.get("owner_org"),
         flags=row.get("flags") or [],
         segments=row.get("segments"),
+        model=row.get("model"),
         created_at=row["created_at"],
     )
 

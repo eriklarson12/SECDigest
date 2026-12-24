@@ -234,7 +234,7 @@ def mock_pipeline(monkeypatch, stored_analysis_row, centroid_writes, edgar_feed,
             management_guidance = "Management expects continued growth."
             summary = "Revenue grew 5.5% year over year."
 
-        return A
+        return A, "gemini-3.6-flash"
 
     async def store_ok(data):
         return stored_analysis_row

@@ -214,7 +214,7 @@ async def _extract_with_overload_retry(
             # Every attempt pays tokens, so pace inside the retry loop, not
             # around it.
             await pacer.acquire(tokens)
-            analysis = await analyze_filing(
+            analysis, _ = await analyze_filing(
                 filing_text=filing_text,
                 form_type=entry.form_type,
                 company_name=entry.company_name,

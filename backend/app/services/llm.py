@@ -89,8 +89,8 @@ async def analyze_filing(
     form_type: str,
     company_name: str,
     ticker: str,
-) -> FilingAnalysis:
-    """Send filing text to Gemini and get structured analysis back.
+) -> tuple[FilingAnalysis, str]:
+    """Send filing text to Gemini; returns the structured analysis and the model that answered.
     Retries once on malformed/schema-mismatched output; raises LLMQuotaError on 429, LLMError otherwise."""
     text = filing_text[: settings.max_filing_chars]
     user_prompt = f"Analyze this {form_type} filing for {company_name} ({ticker}):\n\n{text}"
@@ -103,13 +103,15 @@ async def analyze_filing(
 
     last_error: Exception | None = None
     for attempt in range(2):
-        response = await _generate_with_quota_fallback(user_prompt, config)
+        response, model = await _generate_with_quota_fallback(user_prompt, config)
 
         try:
-            return FilingAnalysis.model_validate_json(response.text or "")
+            analysis = FilingAnalysis.model_validate_json(response.text or "")
         except (ValidationError, ValueError) as e:
             logger.warning("Malformed LLM output on attempt %d: %s", attempt + 1, e)
             last_error = e
+            continue
+        return analysis, _answered_by(response, model)
 
     raise LLMError("LLM returned malformed output after retry") from last_error
 
@@ -128,14 +130,14 @@ async def summarize_earnings(release_text: str) -> tuple[EarningsExtraction, str
 
     last_error: Exception | None = None
     for attempt in range(2):
-        response = await _generate_with_quota_fallback(user_prompt, config)
+        response, model = await _generate_with_quota_fallback(user_prompt, config)
         try:
             extraction = EarningsExtraction.model_validate_json(response.text or "")
         except (ValidationError, ValueError) as e:
             logger.warning("Malformed earnings output on attempt %d: %s", attempt + 1, e)
             last_error = e
             continue
-        return extraction, getattr(response, "model_version", None) or settings.gemini_model
+        return extraction, _answered_by(response, model)
 
     raise LLMError("LLM returned malformed output after retry") from last_error
 
@@ -154,7 +156,7 @@ async def answer_question(
         temperature=0.1,
     )
 
-    response = await _generate_answer(user_prompt, config)
+    response, _ = await _generate_answer(user_prompt, config)
     answer = (response.text or "").strip()
     if not answer:
         raise LLMError("Gemini returned an empty answer")
@@ -199,7 +201,7 @@ async def answer_company_question(question: str, excerpts: list[CompanyExcerpt])
         temperature=0.1,
     )
 
-    response = await _generate_answer(user_prompt, config)
+    response, _ = await _generate_answer(user_prompt, config)
     answer = (response.text or "").strip()
     if not answer:
         raise LLMError("Gemini returned an empty answer")
@@ -236,7 +238,7 @@ async def rerank_chunks(question: str, excerpts: list[str]) -> list[int]:
         temperature=0.0,
     )
     primary, fallback = _qa_models()
-    response = await _generate_with_quota_fallback(
+    response, _ = await _generate_with_quota_fallback(
         f"Question: {question}\n\nExcerpts:\n\n{numbered}", config, primary, fallback
     )
     try:
@@ -247,7 +249,15 @@ async def rerank_chunks(question: str, excerpts: list[str]) -> list[int]:
     return apply_ranking(order, len(excerpts))
 
 
-async def _generate(model: str, user_prompt: str, config: types.GenerateContentConfig):
+def _answered_by(response: types.GenerateContentResponse, model: str) -> str:
+    """The version Gemini reports, or `model`, the name the call was made with."""
+    return getattr(response, "model_version", None) or model
+
+
+async def _generate(
+    model: str, user_prompt: str, config: types.GenerateContentConfig
+) -> tuple[types.GenerateContentResponse, str]:
+    """The response and the model it was asked of, so a fallback's answer names the fallback."""
     try:
         response = await _get_client().aio.models.generate_content(
             model=model,
@@ -271,7 +281,7 @@ async def _generate(model: str, user_prompt: str, config: types.GenerateContentC
         LLM_REQUESTS.labels(model=model, outcome="error").inc()
         raise LLMError("Gemini request failed") from e
     LLM_REQUESTS.labels(model=model, outcome="ok").inc()
-    return response
+    return response, model
 
 
 def _qa_models() -> tuple[str, str]:
@@ -285,7 +295,9 @@ def _qa_models() -> tuple[str, str]:
     return primary, fallback
 
 
-async def _generate_answer(user_prompt: str, config: types.GenerateContentConfig):
+async def _generate_answer(
+    user_prompt: str, config: types.GenerateContentConfig
+) -> tuple[types.GenerateContentResponse, str]:
     """The Q&A model pair under one deadline. The deadline covers the fallback too, so a slow primary is never retried."""
     primary, fallback = _qa_models()
     try:
@@ -300,7 +312,7 @@ async def _generate_with_quota_fallback(
     config: types.GenerateContentConfig,
     primary: str | None = None,
     fallback: str | None = None,
-):
+) -> tuple[types.GenerateContentResponse, str]:
     """Quota exhaustion on the primary model retries once on the fallback model; malformed-output retries stay on the same model.
     Defaults are the analysis pair; the Q&A path passes its own (see _qa_models)."""
     primary = primary or settings.gemini_model

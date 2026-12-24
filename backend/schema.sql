@@ -33,6 +33,9 @@ CREATE TABLE analyses (
     -- Revenue by segment and geography, read from the filing's inline XBRL (roadmap 12.8).
     -- NULL means never computed; a breakdown whose splits are both null means computed, none.
     segments                  JSONB,
+    -- The Gemini model that wrote the row (roadmap 19.10): the quota fallback is a weaker one, and
+    -- a row is cached forever. NULL: analyzed before 2026-12, model unknown.
+    model                     TEXT,
     created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX idx_analyses_ticker     ON analyses(ticker);
@@ -424,3 +427,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.loss_base_rates TO service_
 -- Fill it from backend/ (needs ml/.venv; no Gemini quota, EDGAR only for missing frames):
 --   ml/.venv/bin/python -m ml.score --dry-run
 --   ml/.venv/bin/python -m ml.score
+
+-- --- Migration for databases created before analyses recorded their model (roadmap 19.10) ---
+-- Run BEFORE deploying the code: an insert naming a missing column fails, after the LLM call.
+-- ALTER TABLE analyses ADD COLUMN IF NOT EXISTS model TEXT;  -- NULL: analyzed before 2026-12, model unknown
+-- NOTIFY pgrst, 'reload schema';
+-- Nothing to backfill: no older row says which model answered.

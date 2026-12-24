@@ -176,6 +176,7 @@ describe("findPriorAnalysis", () => {
       management_guidance: null,
       summary: null,
       chunks_expected: null,
+      model: null,
       sic: null,
       sic_description: null,
       owner_org: null,
