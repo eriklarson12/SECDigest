@@ -195,6 +195,7 @@ async def _company_profile(cik: str) -> CompanyProfile:
 def _row_data(
     payload: AnalysisRequest,
     analysis: FilingAnalysis,
+    model: str,
     profile: CompanyProfile,
     flags: list[RedFlag],
     segment_revenue: SegmentRevenue | None,
@@ -214,6 +215,7 @@ def _row_data(
         "risk_factors": analysis.risk_factors,
         "management_guidance": analysis.management_guidance,
         "summary": analysis.summary,
+        "model": model,
         "chunks_expected": chunks_expected,
         "sic": profile.sic,
         "sic_description": profile.sic_description,
@@ -313,7 +315,7 @@ async def _analyze(
 
     await stage(EXTRACTING)
     with llm_errors("LLM analysis failed for %s", payload.accession_number):
-        analysis = await analyze_filing(
+        analysis, model = await analyze_filing(
             filing_text,
             form_type=payload.form_type,
             company_name=payload.company_name,
@@ -325,7 +327,7 @@ async def _analyze(
     chunks_expected = len(embeddings.chunk_text(filing_text))
     profile = await _company_profile(payload.cik)
     # Concurrent duplicate inserts return the existing row.
-    row_data = _row_data(payload, analysis, profile, flags, segment_revenue, chunks_expected)
+    row_data = _row_data(payload, analysis, model, profile, flags, segment_revenue, chunks_expected)
 
     await stage(STORING)
     stored = await _store(row_data, filing_text)

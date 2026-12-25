@@ -422,6 +422,8 @@ class AnalysisResponse(BaseModel):
     flags: list[RedFlag] = Field(default_factory=list)
     # None for rows analyzed before it was recorded, and when the parse failed.
     segments: SegmentRevenue | None = None
+    # The Gemini model that wrote the row, the fallback included. None for rows analyzed before it was recorded.
+    model: str | None = None
     created_at: str
 
 

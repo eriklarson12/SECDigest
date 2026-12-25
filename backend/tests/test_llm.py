@@ -50,7 +50,7 @@ def fake_client(monkeypatch):
 
 async def test_valid_json_parses(fake_client, valid_analysis_json):
     fake_client([valid_analysis_json])
-    result = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    result, _ = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
     assert result.revenue.current == 1000000000
     assert result.revenue.yoy_change_pct == 5.5
     assert result.net_income.yoy_change_pct is None  # nulls preserved
@@ -61,7 +61,7 @@ async def test_malformed_then_valid_retries_once(
     fake_client, malformed_analysis_json, valid_analysis_json
 ):
     fake = fake_client([malformed_analysis_json, valid_analysis_json])
-    result = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    result, _ = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
     assert len(fake.calls) == 2
     assert result.summary == "Revenue grew 5.5% year over year."
 
@@ -135,7 +135,7 @@ async def test_quota_on_primary_falls_back_and_succeeds(
     fake_client, valid_analysis_json
 ):
     fake = fake_client([FakeQuotaError("exhausted"), valid_analysis_json])
-    result = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    result, _ = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
     assert result.revenue.current == 1000000000
     assert [c["model"] for c in fake.calls] == [
         settings.gemini_model,
@@ -164,6 +164,50 @@ async def test_malformed_output_does_not_switch_models(
     fake = fake_client([malformed_analysis_json, valid_analysis_json])
     await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
     assert [c["model"] for c in fake.calls] == [settings.gemini_model] * 2
+
+
+# --- which model answered (roadmap 19.10) ---
+
+async def test_an_analysis_names_the_fallback_that_wrote_it(fake_client, valid_analysis_json):
+    fake_client([FakeQuotaError("exhausted"), valid_analysis_json])
+    _, model = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    assert model == settings.gemini_fallback_model != settings.gemini_model
+
+
+async def test_a_resample_on_the_primary_names_the_primary(
+    fake_client, malformed_analysis_json, valid_analysis_json
+):
+    fake_client([malformed_analysis_json, valid_analysis_json])
+    _, model = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    assert model == settings.gemini_model
+
+
+async def test_the_answering_call_is_named_when_the_attempts_used_different_models(
+    fake_client, malformed_analysis_json, valid_analysis_json
+):
+    """The primary's quota can run out between the first sample and the retry."""
+    fake_client([malformed_analysis_json, FakeQuotaError("exhausted"), valid_analysis_json])
+    _, model = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    assert model == settings.gemini_fallback_model
+
+
+async def test_an_analysis_prefers_the_version_gemini_reports(monkeypatch, valid_analysis_json):
+    fake = FakeGenAI([])
+
+    async def generate(*, model, contents, config):
+        return VersionedResponse(valid_analysis_json, "gemini-3.6-flash-002")
+
+    fake.generate_content = generate
+    monkeypatch.setattr(llm, "_get_client", lambda: fake)
+    _, model = await analyze_filing("filing text", "10-Q", "Apple Inc.", "AAPL")
+    assert model == "gemini-3.6-flash-002"
+
+
+async def test_an_earnings_summary_names_the_fallback_that_wrote_it(fake_client):
+    """It named the primary whenever the response carried no model_version."""
+    fake_client([FakeQuotaError("exhausted"), _EARNINGS_JSON])
+    _, model = await summarize_earnings("release text")
+    assert model == settings.gemini_fallback_model
 
 
 # --- Q&A model routing (GEMINI_QA_MODEL): RPD is metered per model, so Q&A runs on its own, keeping questions

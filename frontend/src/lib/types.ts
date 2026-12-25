@@ -55,6 +55,9 @@ export interface AnalysisResponse {
   /** Revenue by segment and geography from the filing's inline XBRL (roadmap 12.8). Null when
    * never computed; optional so an older backend still type-checks. Render through `lib/segments.ts`. */
   segments?: SegmentRevenue | null;
+  /** The Gemini model that wrote the analysis, the quota fallback included. Null for rows
+   * analyzed before it was recorded. Nothing renders it. */
+  model: string | null;
   created_at: string;
 }
 

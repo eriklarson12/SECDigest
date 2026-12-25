@@ -1838,3 +1838,34 @@ def test_stored_flags_round_trip_and_a_row_without_the_column_reads_empty(stored
         }
     ]
     assert database._row_to_response(row).flags[0].kind == "material_weakness"
+
+
+# --- The model on the stored row (roadmap 19.10) ---
+
+def test_the_stored_row_names_the_model_that_wrote_it(
+    monkeypatch, stored_analysis_row, mock_pipeline
+):
+    written = {}
+    extract = analysis_pipeline.analyze_filing
+
+    async def fallback_answered(filing_text, form_type, company_name, ticker):
+        analysis, _ = await extract(filing_text, form_type, company_name, ticker)
+        return analysis, "gemini-3.5-flash-lite"
+
+    async def capture(data):
+        written.update(data)
+        return stored_analysis_row
+
+    monkeypatch.setattr(analysis_pipeline, "analyze_filing", fallback_answered)
+    monkeypatch.setattr(database, "create_analysis", capture)
+    assert client.post("/api/analysis", json=VALID_PAYLOAD).status_code == 200
+    assert written["model"] == "gemini-3.5-flash-lite"
+
+
+def test_a_stored_model_round_trips_and_a_row_without_the_column_reads_none(stored_analysis_row):
+    row = stored_analysis_row.model_dump()
+    row.pop("model")
+    assert database._row_to_response(row).model is None
+
+    row["model"] = "gemini-3.5-flash-lite"
+    assert database._row_to_response(row).model == "gemini-3.5-flash-lite"

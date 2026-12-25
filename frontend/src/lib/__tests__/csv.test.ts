@@ -19,6 +19,7 @@ function analysis(overrides: Partial<AnalysisResponse> = {}): AnalysisResponse {
     management_guidance: "Growth expected.",
     summary: "A solid quarter.",
     chunks_expected: null,
+    model: null,
     sic: "3571",
     sic_description: "Electronic Computers",
     owner_org: "06 Technology",
